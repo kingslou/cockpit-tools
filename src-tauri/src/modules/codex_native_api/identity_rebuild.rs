@@ -1,9 +1,27 @@
 //! Complete wire-history checkpoints with a bounded hot cache. Blob provenance stays immutable.
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[path = "identity_checkpoint.rs"]
-mod checkpoint_store;
+pub(super) mod checkpoint_store;
+
+// Checkpoints keep reusable settings, but a prior turn's forced tool choice
+// must not force another call when the current request leaves the choice open.
+pub(super) fn inherited_parameter(key: &str, mut value: Value) -> Value {
+    if key != "tool_choice" {
+        return value;
+    }
+    if value["type"] == "allowed_tools" {
+        if value["mode"] == "required" {
+            value["mode"] = Value::String("auto".into());
+        }
+        return value;
+    }
+    if value == "required" || value.is_object() {
+        return Value::String("auto".into());
+    }
+    value
+}
 
 const MAX_CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHE_BYTES: i64 = 64 * 1024 * 1024;
@@ -25,6 +43,9 @@ pub(crate) struct Plan {
     pub headers: HeaderMap,
     pub body: Value,
     pub base_revision: i64,
+    // A replay-only custom result merge must not replace accepted source history.
+    // This also maps every merged item's original ID to its ordered result group.
+    pub source_input: Option<Arc<Vec<Value>>>,
 }
 
 pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
@@ -143,17 +164,7 @@ pub(super) fn full_input(
     let Some(previous) = checkpoint_store::transcript(connection, caller, thread, previous)? else {
         return Ok(false);
     };
-    let strip = |items: &[Value]| {
-        items
-            .iter()
-            .map(|item| {
-                let mut item = item.clone();
-                item.as_object_mut().map(|o| o.remove("id"));
-                item
-            })
-            .collect::<Vec<_>>()
-    };
-    Ok(strip(input).starts_with(&strip(&previous)))
+    Ok(matches_checkpoint_prefix(&previous, input))
 }
 
 pub(super) fn blob_accepted(
@@ -305,7 +316,9 @@ pub(super) fn may_publish_affinity(
     generation: Option<&Generation>,
 ) -> Result<bool, ServiceError> {
     let Some(generation) = generation else {
-        return Ok(true);
+        // Binding an unverified continuation is not proof that its upstream
+        // accepted it. An unsent candidate must not leave a new routing pin.
+        return Ok(!context.requires_forwarding_account_pin());
     };
     if generation.activate {
         return Ok(false);
@@ -435,13 +448,13 @@ fn resource_handles(value: &Value, inherited_definition: bool) -> bool {
         _ => false,
     }
 }
-pub(super) fn replay_tools(tools: Option<&Value>) -> bool {
+pub(in crate::modules::codex_native_api) fn replay_tools(tools: Option<&Value>) -> bool {
     tools.is_none_or(|tools| !resource_handles(tools, false))
 }
 
 /// Validate a self-contained wire representation without decrypting or dropping
 /// content. Server-only item references and nonportable attachment handles decline.
-pub(super) fn replay_items(items: &[Value]) -> bool {
+pub(in crate::modules::codex_native_api) fn replay_items(items: &[Value]) -> bool {
     fn parts(value: &Value, agent: bool) -> bool {
         value.as_array().is_some_and(|parts| {
             parts.iter().all(|part| match part["type"].as_str() {
@@ -456,6 +469,11 @@ pub(super) fn replay_items(items: &[Value]) -> bool {
             })
         })
     }
+    let completed_calls: HashSet<_> = items
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .filter_map(|item| item["call_id"].as_str())
+        .collect();
     items.iter().all(|item| {
         if !item.is_object() || resource_handles(item, false) {
             return false;
@@ -495,10 +513,16 @@ pub(super) fn replay_items(items: &[Value]) -> bool {
                 .as_str()
                 .is_some_and(|v| !v.is_empty()),
             Some("function_call") => {
+                // A matching client result establishes historical completion,
+                // including argument parsing errors. Without that evidence,
+                // retain the strict check used to publish new output safely.
                 item["name"].is_string()
-                    && item["arguments"]
-                        .as_str()
-                        .is_some_and(|a| serde_json::from_str::<Value>(a).is_ok())
+                    && item["arguments"].as_str().is_some_and(|arguments| {
+                        item["call_id"]
+                            .as_str()
+                            .is_some_and(|id| completed_calls.contains(id))
+                            || serde_json::from_str::<Value>(arguments).is_ok()
+                    })
             }
             Some("custom_tool_call") => item["name"].is_string() && item["input"].is_string(),
             Some("function_call_output" | "custom_tool_call_output") => {
@@ -518,25 +542,41 @@ pub(super) fn replay_items(items: &[Value]) -> bool {
     })
 }
 
-pub(super) fn paired_tools(items: &[Value]) -> bool {
-    let mut pending = HashSet::new();
+pub(in crate::modules::codex_native_api) fn paired_tools(items: &[Value]) -> bool {
+    paired_tool_items(items)
+}
+
+pub(in crate::modules::codex_native_api) fn paired_tool_items<'a>(
+    items: impl IntoIterator<Item = &'a Value>,
+) -> bool {
+    let mut pending = HashMap::new();
     let mut seen = HashSet::new();
     for item in items {
         match item.get("type").and_then(Value::as_str) {
-            Some("function_call" | "custom_tool_call") => {
+            Some(kind @ ("function_call" | "custom_tool_call" | "local_shell_call")) => {
                 let Some(id) = item.get("call_id").and_then(Value::as_str) else {
                     return false;
                 };
                 if !seen.insert(id) {
                     return false;
                 }
-                pending.insert(id);
+                // Official LocalShellCall returns FunctionCallOutput, including
+                // the synthetic "aborted" result inserted by the client.
+                let output = if kind == "custom_tool_call" {
+                    "custom_tool_call_output"
+                } else {
+                    "function_call_output"
+                };
+                pending.insert(id, output);
             }
-            Some("function_call_output" | "custom_tool_call_output") => {
+            Some(kind @ ("function_call_output" | "custom_tool_call_output")) => {
+                if super::super::responses_host_results::is_standalone(item) {
+                    continue;
+                }
                 let Some(id) = item.get("call_id").and_then(Value::as_str) else {
                     return false;
                 };
-                if !pending.remove(id) {
+                if pending.remove(id) != Some(kind) {
                     return false;
                 }
             }
@@ -546,18 +586,52 @@ pub(super) fn paired_tools(items: &[Value]) -> bool {
     pending.is_empty()
 }
 
-fn merge_checkpoint(previous: Vec<Value>, incoming: &[Value]) -> Option<Vec<Value>> {
-    let without_ids = |items: &[Value]| {
-        items
-            .iter()
-            .map(|item| {
-                let mut item = item.clone();
-                item.as_object_mut()?.remove("id");
-                Some(item)
-            })
-            .collect::<Option<Vec<_>>>()
-    };
-    if without_ids(incoming)?.starts_with(&without_ids(&previous)?) {
+/// Compare against an authenticated caller/thread checkpoint, never arbitrary
+/// client history. Some clients omit an empty plaintext marker on replay. Only
+/// that direction is equivalent, and only for the otherwise identical call.
+/// Keep the input and opaque-reference validation unchanged.
+fn matches_checkpoint_prefix(previous: &[Value], incoming: &[Value]) -> bool {
+    incoming.len() >= previous.len()
+        && previous.iter().zip(incoming).all(|(saved, replayed)| {
+            let (Some(saved), Some(replayed)) = (saved.as_object(), replayed.as_object()) else {
+                return false;
+            };
+            let mut saved = saved.clone();
+            let mut replayed = replayed.clone();
+            saved.remove("id");
+            replayed.remove("id");
+            if saved == replayed {
+                return true;
+            }
+            let omitted_plaintext_marker = saved.get("type").and_then(Value::as_str)
+                == Some("function_call")
+                && saved.get("namespace").and_then(Value::as_str) == Some("collaboration")
+                && matches!(
+                    saved.get("name").and_then(Value::as_str),
+                    Some("spawn_agent" | "send_message" | "followup_task")
+                )
+                && saved
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty())
+                && saved
+                    .get("encrypted_function_args")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                && !replayed.contains_key("encrypted_function_args");
+            if !omitted_plaintext_marker {
+                return false;
+            }
+            saved.remove("encrypted_function_args");
+            saved == replayed
+        })
+}
+
+pub(super) fn merge_checkpoint(previous: Vec<Value>, incoming: &[Value]) -> Option<Vec<Value>> {
+    if !previous.iter().chain(incoming).all(Value::is_object) {
+        return None;
+    }
+    if matches_checkpoint_prefix(&previous, incoming) {
         return Some(incoming.to_vec());
     }
     // Incremental input may only finish pending tools or append a fresh user turn.
@@ -605,10 +679,36 @@ pub(super) fn complete_input_available(
     else {
         return Ok(false);
     };
-    Ok(replay_items(&transcript) && paired_tools(&transcript))
+    Ok(super::super::responses_custom_results::replayable(&transcript))
 }
 
 impl IdentityStore {
+    /// An omitted input is a valid first turn with instructions/tools only.
+    /// Admit its empty history only inside opt-in capability replacement.
+    pub(crate) fn normalize_capability_input(
+        &self,
+        context: &mut RequestIdentity,
+        headers: &HeaderMap,
+        body: &mut Value,
+    ) -> Result<(), ServiceError> {
+        self.normalize_http_input(context, headers, body)?;
+        if body.get("input").is_none_or(Value::is_null) {
+            body["input"] = serde_json::json!([]);
+        }
+        if body["input"].as_array().is_some_and(Vec::is_empty)
+            && context.opaque.is_empty()
+            && !headers.contains_key("conversation_id")
+            && !headers.contains_key("x-codex-turn-state")
+            && ["previous_response_id", "conversation", "conversation_id"]
+                .iter()
+                .all(|key| body.get(key).is_none_or(Value::is_null))
+            && replay_tools(body.get("tools"))
+        {
+            context.portable_body = true;
+        }
+        Ok(())
+    }
+
     /// Normalize only an OAuth HTTP request (or a planning-only copy), before
     /// checkpoint capture. Keep the logical identities generated by inspection
     /// when a generic SDK supplied no explicit session/thread metadata.
@@ -618,14 +718,30 @@ impl IdentityStore {
         headers: &HeaderMap,
         body: &mut Value,
     ) -> Result<bool, ServiceError> {
-        let Some(Value::String(text)) = body.get("input") else {
-            return Ok(false);
+        let input = match body.get("input") {
+            Some(Value::String(text)) => serde_json::json!([
+                {"type":"message","role":"user","content":[{"type":"input_text","text":text}]}
+            ]),
+            None | Some(Value::Null)
+                if body.get("previous_response_id").and_then(Value::as_str)
+                    .is_some_and(|previous| !previous.trim().is_empty()) =>
+            {
+                // The checkpoint provides all input for a continuation with no delta.
+                Value::Array(Vec::new())
+            }
+            _ => return Ok(false),
         };
-        body["input"] = serde_json::json!([{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}]);
+        body["input"] = input;
         let mut probe_headers = headers.clone();
         let mut probe = body.clone();
         supplement_identities(context, &mut probe_headers, &mut probe)?;
-        *context = self.inspect_for_rebuild(&context.caller, &probe_headers, &probe)?;
+        let mapping_enabled = context.session_identity_mapping_enabled;
+        *context = if context.forwarding {
+            self.inspect_for_forwarding(&context.caller, &probe_headers, &probe, true)?
+        } else {
+            self.inspect_for_rebuild(&context.caller, &probe_headers, &probe)?
+        };
+        context.session_identity_mapping_enabled = mapping_enabled;
         Ok(true)
     }
 
@@ -683,13 +799,14 @@ impl IdentityStore {
         ] {
             if parameter_source.get(key).is_none() {
                 if let Some(value) = parameters.get(key) {
-                    object.insert(key.into(), value.clone());
+                    object.insert(key.into(), inherited_parameter(key, value.clone()));
                 }
             }
         }
         // Revalidate the real request, including parameter inheritance and all
         // cached tool/cipher evidence, instead of trusting a planning preview.
         let mut expanded = self.inspect_for_rebuild(&context.caller, headers, &candidate)?;
+        expanded.session_identity_mapping_enabled = context.session_identity_mapping_enabled;
         let plan = self
             .configure_rebuild(&mut expanded, headers, &candidate, true)?
             .ok_or_else(incomplete)?;
@@ -729,6 +846,7 @@ impl IdentityStore {
         let mut missing = false;
         for (key, value) in parameters {
             if !object.contains_key(&key) {
+                let value = inherited_parameter(&key, value);
                 object.insert(key, value);
                 missing = true;
             }
@@ -770,6 +888,11 @@ impl IdentityStore {
         )?;
         let mut origin: Option<String> = context.state_account_id.clone();
         for reference in &context.opaque {
+            // History blobs are sent for the upstream to judge. They do not
+            // prove ownership of a server resource or authorize replay.
+            if context.forwarding && reference.kind == "encrypted" {
+                continue;
+            }
             if automatic_history::is_unregistered(context, reference) {
                 return Err(automatic_history::incomplete());
             }
@@ -784,13 +907,19 @@ impl IdentityStore {
             {
                 continue;
             }
-            let (account, _) = validate_opaque(
+            let found = automatic_history::lookup(
                 &connection,
                 &context.caller,
                 reference,
                 context.thread_id.as_deref(),
                 context.turn_id.as_deref(),
             )?;
+            let Some((account, _)) = found else {
+                if context.forwarding {
+                    continue;
+                }
+                return Err(unknown_state());
+            };
             if reference.kind == "encrypted" {
                 if let Some(scope) = &accepted {
                     if blob_accepted(
@@ -951,12 +1080,15 @@ impl IdentityStore {
         });
         drop(connection);
         context.rebuild_base_revision = Some(base_revision);
-        if !paired_tools(&transcript) {
+        let Some(replay) = super::super::responses_custom_results::replay(&transcript) else {
             return Ok(None);
-        }
+        };
+        let (mut fresh_input, source_input) = match replay {
+            std::borrow::Cow::Borrowed(_) => (transcript, None),
+            std::borrow::Cow::Owned(replay) => (replay, Some(Arc::new(transcript))),
+        };
         let mut upstream_headers = headers.clone();
         let mut upstream_body = body.clone();
-        let mut fresh_input = transcript;
         if !context.portable_body {
             for item in &mut fresh_input {
                 item.as_object_mut().unwrap().remove("id");
@@ -1003,6 +1135,7 @@ impl IdentityStore {
             headers: upstream_headers,
             body: upstream_body,
             base_revision,
+            source_input,
         }))
     }
 
@@ -1051,6 +1184,8 @@ impl IdentityStore {
                 .as_ref()
                 .map(|input| {
                     checkpoint_store::Encoded::prepare(
+                        &self.checkpoint_reader()?,
+                        &binding.caller,
                         input,
                         output,
                         generation.parameters.as_ref(),
@@ -1152,12 +1287,20 @@ impl IdentityStore {
 }
 
 impl RequestIdentity {
+    pub(crate) fn requires_forwarding_account_pin(&self) -> bool {
+        self.forwarding && !self.opaque.is_empty()
+    }
+
     pub(crate) fn start_rebuild_generation(&mut self, plan: &Plan) {
         self.rebuild_base_revision = Some(plan.base_revision);
         self.rebuild_new_generation = true;
         self.generation = None;
+        if let Some(input) = &plan.source_input {
+            self.rebuild_input = Some((**input).clone());
+        }
     }
     pub(crate) fn retain_binding_generation(&mut self, binding: &Binding) {
+        self.session_identity_mapping_enabled = binding.session_identity_mapping_enabled;
         if let Some(generation) = &binding.generation {
             self.generation = Some(generation.id.clone());
         }

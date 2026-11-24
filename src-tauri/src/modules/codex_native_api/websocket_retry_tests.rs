@@ -19,25 +19,37 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as ClientMessage};
 #[path = "request_fault_websocket_tests.rs"]
 mod request_fault_websocket_tests;
+#[path = "cpa_error_envelopes_tests.rs"]
+mod cpa_error_envelopes_tests;
+#[path = "websocket_continuation_tests.rs"]
+mod continuation_tests;
 
 #[derive(Clone)]
 enum Behavior {
+    Continuation { error: Value, delayed: bool, business: Option<Value>, always: bool },
+    QuotaGate { metadata: bool, business: Option<Value>, reused: bool, wait_interrupt: bool },
+    WaitForInterrupt,
     Success,
+    DropHandshakeAfterRequest,
     Handshake(u16),
     HandshakeBody(u16, Value),
     First401UntilRefresh,
     CreatedThen401,
     CreatedThenOverload,
+    FirstCapacityThenComplete { delayed: bool },
     OutputThenOverload,
     SuccessThenOverload,
     SuccessThenAlwaysOverload,
     FirstError(Value),
+    MetadataThenError(Value, Value),
+    MetadataThenSuccess(Value),
     Close1009,
     CreatedThenClose1009,
 }
 
 struct Upstream {
     behavior: Behavior,
+    response_id: &'static str,
     attempts: AtomicUsize,
     handshakes: Mutex<Vec<HeaderMap>>,
     requests: Mutex<Vec<(HeaderMap, Value)>>,
@@ -63,14 +75,40 @@ async fn endpoint(state: Arc<Upstream>, headers: HeaderMap, ws: WebSocketUpgrade
     }
     ws.on_upgrade(move |mut socket| async move {
         let Some(Ok(Message::Text(request))) = socket.recv().await else { return; };
-        let body = serde_json::from_str(request.as_str()).unwrap();
-        state.requests.lock().unwrap().push((headers.clone(), body));
+        let body: Value = serde_json::from_str(request.as_str()).unwrap();
+        state.requests.lock().unwrap().push((headers.clone(), body.clone()));
+        if matches!(state.behavior, Behavior::Continuation { .. }) {
+            continuation_tests::serve(&state, &headers, &mut socket, body).await;
+            return;
+        }
         if matches!(state.behavior,Behavior::Close1009 | Behavior::CreatedThenClose1009) {
             if matches!(state.behavior,Behavior::CreatedThenClose1009) {
                 socket.send(Message::Text(json!({"type":"response.created","response":{"id":"oversized"}}).to_string().into())).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
             let _=socket.send(Message::Close(Some(axum::extract::ws::CloseFrame{code:1009,reason:"message too big".into()}))).await;
+            return;
+        }
+        if let Behavior::QuotaGate { metadata, business, reused: false, wait_interrupt } = &state.behavior {
+            quota_gate_events(&mut socket, *metadata, business.as_ref(), *wait_interrupt, if state.response_id == "completed" {"quota-active"} else {"quota-backup-active"}).await;
+            return;
+        }
+        if matches!(state.behavior, Behavior::WaitForInterrupt) {
+            socket.send(Message::Text(json!({"type":"response.created","response":{"id":"backup-active","output":[]}}).to_string().into())).await.unwrap();
+            loop {
+                match socket.recv().await {
+                    Some(Ok(Message::Text(text))) => {
+                        let control: Value = serde_json::from_str(text.as_str()).unwrap();
+                        state.requests.lock().unwrap().push((headers.clone(), control.clone()));
+                        assert_eq!(control["response_id"], "backup-active");
+                        break;
+                    }
+                    Some(Ok(Message::Ping(value))) => { socket.send(Message::Pong(value)).await.unwrap(); }
+                    _ => return,
+                }
+            }
+            socket.send(Message::Text(json!({"type":"response.completed","response":{"id":"backup-active","status":"completed","output":[]}}).to_string().into())).await.unwrap();
+            while socket.recv().await.is_some() {}
             return;
         }
         let error = json!({"type":"error","status":401,"error":{"code":"invalid_api_key","message":"expired"}});
@@ -81,6 +119,11 @@ async fn endpoint(state: Arc<Upstream>, headers: HeaderMap, ws: WebSocketUpgrade
                 socket.send(Message::Text(json!({"type":"response.created","response":{"id":"active"}}).to_string().into())).await.unwrap();
                 error
             }
+            Behavior::FirstCapacityThenComplete { delayed } if state.attempts.load(Ordering::SeqCst) == 1 => {
+                socket.send(Message::Text(json!({"type":"response.created","response":{"id":"capacity-active","output":[]}}).to_string().into())).await.unwrap();
+                if *delayed { tokio::time::sleep(Duration::from_millis(400)).await; }
+                json!({"type":"error","error":{"code":"queue_full","message":"Synthetic capacity rejection"}})
+            }
             Behavior::CreatedThenOverload | Behavior::OutputThenOverload => {
                 socket.send(Message::Text(json!({"type":"response.created","response":{"id":"active"}}).to_string().into())).await.unwrap();
                 if matches!(state.behavior, Behavior::OutputThenOverload) {
@@ -89,14 +132,29 @@ async fn endpoint(state: Arc<Upstream>, headers: HeaderMap, ws: WebSocketUpgrade
                 json!({"type":"error","error":{"code":"server_is_overloaded","type":"service_unavailable_error","message":"overloaded"}})
             }
             Behavior::FirstError(error) => error.clone(),
+            Behavior::MetadataThenError(metadata, error) => {
+                socket.send(Message::Text(metadata.to_string().into())).await.unwrap();
+                error.clone()
+            }
+            Behavior::MetadataThenSuccess(metadata) => {
+                socket.send(Message::Text(metadata.to_string().into())).await.unwrap();
+                json!({"type":"response.completed","response":{"id":state.response_id,"status":"completed","output":[]}})
+            }
             Behavior::SuccessThenAlwaysOverload if state.attempts.load(Ordering::SeqCst) > 1 => {
                 json!({"type":"error","error":{"code":"server_is_overloaded","type":"service_unavailable_error"}})
             }
-            _ => json!({"type":"response.completed","response":{"id":"completed","status":"completed","output":[]}}),
+            _ => json!({"type":"response.completed","response":{"id":state.response_id,"status":"completed","output":[]}}),
         };
         let _ = socket.send(Message::Text(event.to_string().into())).await;
         while let Some(Ok(message)) = socket.recv().await {
             if matches!(message, Message::Close(_)) { break; }
+            if let Behavior::QuotaGate { metadata, business, reused: true, wait_interrupt } = &state.behavior {
+                if let Message::Text(text) = &message {
+                    state.requests.lock().unwrap().push((headers.clone(), serde_json::from_str(text.as_str()).unwrap()));
+                    quota_gate_events(&mut socket, *metadata, business.as_ref(), *wait_interrupt, if state.response_id == "completed" {"quota-active"} else {"quota-backup-active"}).await;
+                    return;
+                }
+            }
             if matches!(state.behavior, Behavior::SuccessThenOverload | Behavior::SuccessThenAlwaysOverload) && matches!(message, Message::Text(_)) {
                 socket.send(Message::Text(json!({"type":"response.created","response":{"id":"second"}}).to_string().into())).await.unwrap();
                 socket.send(Message::Text(json!({"type":"error","error":{"code":"server_is_overloaded","type":"service_unavailable_error"}}).to_string().into())).await.unwrap();
@@ -241,10 +299,12 @@ struct RetryHost {
     policy: ExecutionPolicy,
     selections: Mutex<Vec<RouteRequest>>,
     failures: Mutex<Vec<(String, u16, Option<Duration>)>>,
+    failure_scopes: Mutex<Vec<bool>>,
     reports: Mutex<Vec<RequestReport>>,
     capacity: Arc<tokio::sync::Semaphore>,
     refreshable: AtomicBool,
     refresh_fails: AtomicBool,
+    passthrough: AtomicBool,
 }
 
 impl Host for RetryHost {
@@ -303,7 +363,14 @@ impl Host for RetryHost {
                 }),
             );
             Ok(Route {
+                continuity_account_id: None,
                 installation_profile: None,
+                official_authorization_revision: None,
+                official_registration_id: None,
+                official_fallback_registration_id: None,
+                official_fallback_authorization_revision: None,
+                authorization_scope_fingerprint: None,
+                official_fallback_failure: None,
                 transport_identity: None,
                 account_id: account.into(),
                 owner_id: format!("owner-{account}"),
@@ -314,6 +381,7 @@ impl Host for RetryHost {
                 proxy_url: None,
                 proxy_route: None,
                 chatgpt: self.refreshable.load(Ordering::Acquire),
+                chatgpt_plan: false,
                 wire_api: WireApi::Responses,
                 compact_endpoint: None,
                 websocket_endpoint: None,
@@ -324,6 +392,9 @@ impl Host for RetryHost {
     }
     fn models<'a>(&'a self, _: &'a Caller) -> BoxFuture<'a, Result<Value, ServiceError>> {
         Box::pin(async { Ok(json!({})) })
+    }
+    fn responses_websocket_passthrough<'a>(&'a self, _: &'a Caller, _: &'a Route) -> BoxFuture<'a, Result<bool, ServiceError>> {
+        Box::pin(async { Ok(self.passthrough.load(Ordering::Acquire)) })
     }
     fn execution_policy(&self) -> BoxFuture<'_, Result<ExecutionPolicy, ServiceError>> {
         Box::pin(async { Ok(self.policy.clone()) })
@@ -341,6 +412,15 @@ impl Host for RetryHost {
                 .push((account.into(), status, delay));
         })
     }
+    fn route_failed_for_model<'a>(
+        &'a self, account: &'a str, _: &'a str, status: u16,
+        delay: Option<Duration>, credential_scope: bool,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.failure_scopes.lock().unwrap().push(credential_scope);
+            self.route_failed(account, status, delay).await;
+        })
+    }
     fn record(&self, report: RequestReport) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.reports.lock().unwrap().push(report);
@@ -354,19 +434,25 @@ struct Fixture {
     first: Arc<Upstream>,
     second: Arc<Upstream>,
     task: tokio::task::JoinHandle<()>,
+    raw_task: Option<tokio::task::JoinHandle<()>>,
     path: PathBuf,
 }
 
 impl Fixture {
     async fn start(first: Behavior, policy: ExecutionPolicy, broken_first: bool) -> Self {
+        Self::start_with_second(first, Behavior::Success, policy, broken_first).await
+    }
+    async fn start_with_second(first: Behavior, second: Behavior, policy: ExecutionPolicy, broken_first: bool) -> Self {
         let first = Arc::new(Upstream {
             behavior: first,
+            response_id: "completed",
             attempts: AtomicUsize::new(0),
             handshakes: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
         });
         let second = Arc::new(Upstream {
-            behavior: Behavior::Success,
+            behavior: second,
+            response_id: "completed-b",
             attempts: AtomicUsize::new(0),
             handshakes: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
@@ -377,6 +463,9 @@ impl Fixture {
                 get({
                     let state = first.clone();
                     move |headers, ws| endpoint(state.clone(), headers, ws)
+                }).post({
+                    let state = first.clone();
+                    move |headers, body| quota_gate_tests::http_endpoint(state.clone(), headers, body)
                 }),
             )
             .route(
@@ -384,6 +473,9 @@ impl Fixture {
                 get({
                     let state = second.clone();
                     move |headers, ws| endpoint(state.clone(), headers, ws)
+                }).post({
+                    let state = second.clone();
+                    move |headers, body| quota_gate_tests::http_endpoint(state.clone(), headers, body)
                 }),
             );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -391,7 +483,25 @@ impl Fixture {
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let first_base = if broken_first {
+        let mut raw_task = None;
+        let first_base = if matches!(first.behavior, Behavior::DropHandshakeAfterRequest) {
+            let raw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/a", raw.local_addr().unwrap());
+            let source = first.clone();
+            raw_task = Some(tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                loop {
+                    let (mut stream, _) = raw.accept().await.unwrap();
+                    let mut bytes = [0; 4096];
+                    assert!(stream.read(&mut bytes).await.unwrap() > 0);
+                    source.attempts.fetch_add(1, Ordering::SeqCst);
+                    // The request reached upstream; losing its response is
+                    // ambiguous and must still consume the send retry budget.
+                    drop(stream);
+                }
+            }));
+            base
+        } else if broken_first {
             let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}/a", unused.local_addr().unwrap());
             drop(unused);
@@ -404,10 +514,12 @@ impl Fixture {
             policy,
             selections: Mutex::new(Vec::new()),
             failures: Mutex::new(Vec::new()),
+            failure_scopes: Mutex::new(Vec::new()),
             reports: Mutex::new(Vec::new()),
             capacity: Arc::new(tokio::sync::Semaphore::new(1)),
             refreshable: AtomicBool::new(true),
             refresh_fails: AtomicBool::new(false),
+            passthrough: AtomicBool::new(true),
         });
         let path = std::env::temp_dir().join(format!("native-ws-retry-{}", uuid::Uuid::now_v7()));
         let handle = crate::modules::codex_native_api::start(
@@ -424,6 +536,7 @@ impl Fixture {
             first,
             second,
             task,
+            raw_task,
             path,
         }
     }
@@ -457,6 +570,7 @@ impl Fixture {
         self.handle.shutdown(Duration::from_secs(2)).await.unwrap();
         assert_eq!(self.host.capacity.available_permits(), 1);
         self.task.abort();
+        if let Some(task) = self.raw_task { task.abort(); }
         let _ = std::fs::remove_dir_all(self.path);
     }
 }
@@ -531,7 +645,7 @@ async fn reused_websocket_turn_is_probed_before_output_and_retains_opaque_owner(
                 "turn {turn}: {event}"
             );
         }
-        assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), if permanent { 4 } else { 2 });
         assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 0);
         socket.close(None).await.unwrap();
         fixture.finish().await;
@@ -623,12 +737,12 @@ async fn websocket_retry_server_status_has_its_own_budget_before_account_switch(
 #[tokio::test]
 async fn websocket_retry_network_send_budget_is_independent_of_status_budget() {
     let fixture = Fixture::start(
-        Behavior::Success,
+        Behavior::DropHandshakeAfterRequest,
         ExecutionPolicy {
             send_retries: 1,
             ..policy()
         },
-        true,
+        false,
     )
     .await;
     assert_eq!(
@@ -636,6 +750,7 @@ async fn websocket_retry_network_send_budget_is_independent_of_status_budget() {
         "response.completed"
     );
     assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 2);
     assert!(fixture.host.failures.lock().unwrap().is_empty());
     // Two network attempts plus the alternate account's successful attempt.
     let host = fixture.host.clone();
@@ -741,7 +856,7 @@ async fn automatic_history_websocket_error_is_terminal_while_connection_stays_op
         .insert("authorization", HeaderValue::from_static("Bearer local"));
     let (mut socket, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
     let mut body = request();
-    body["input"] = json!([{"type":"reasoning","encrypted_content":"legacy-cipher"}]);
+    body["input"] = json!([{"type":"reasoning","encrypted_content":super::super::codex_cpa_wire::synthetic_gpt_signature(11)}]);
     socket
         .send(ClientMessage::Text(body.to_string().into()))
         .await
@@ -865,5 +980,62 @@ async fn websocket_refresh_failure_cannot_transfer_known_opaque_owner() {
         .unwrap()
         .iter()
         .all(|request| request.excluded_account_ids.is_empty()));
+    fixture.finish().await;
+}
+
+#[path = "websocket_quota_gate_tests.rs"]
+mod quota_gate_tests;
+use quota_gate_tests::quota_gate_events;
+
+#[tokio::test]
+async fn websocket_single_account_capacity_reselects_owner_and_releases_permit() {
+    for delayed in [false, true] {
+        let fixture = Fixture::start(
+            Behavior::FirstCapacityThenComplete { delayed },
+            ExecutionPolicy { credential_retries: 1, status_retries: 0, bootstrap_retries: 0, ..policy() },
+            false,
+        ).await;
+        let events = fixture.request(request(), if delayed { 2 } else { 1 }).await;
+        assert!(events.iter().any(|event| event["type"] == "response.completed"), "{events:?}");
+        assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 0);
+        let selections = fixture.host.selections.lock().unwrap().clone();
+        assert!(selections.iter().any(|request| request.preferred_account_id.as_deref() == Some("a") && !request.force_refresh));
+        let sent = fixture.first.requests.lock().unwrap().clone();
+        assert_eq!(sent[0].1, sent[1].1);
+        assert_eq!(sent[0].0["session-id"], sent[1].0["session-id"]);
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn websocket_capacity_error_with_tool_evidence_never_replays() {
+    for event in [
+        json!({"type":"response.failed","response":{"error":{"code":"queue_full"},"output":[{"type":"function_call","name":"write_file","call_id":"already-executed","arguments":"{}"}]}}),
+        json!({"type":"error","error":{"code":"server_overloaded"},"metadata":{"arguments":"partial execution"}}),
+        json!({"type":"response.failed","response":{"error":{"code":"flex_unavailable"},"usage":{"output_tokens":1},"output":[]}}),
+    ] {
+        let fixture = Fixture::start(Behavior::FirstError(event), policy(), false).await;
+        let _ = fixture.request(request(), 1).await;
+        assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.host.selections.lock().unwrap().len(), 1);
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn websocket_new_capacity_code_keeps_failover_and_stops_after_backup_tool_output() {
+    let fixture = Fixture::start_with_second(
+        Behavior::FirstError(json!({"type":"error","error":{"code":"queue_full"}})),
+        Behavior::OutputThenOverload,
+        ExecutionPolicy { status_retries: 0, ..policy() }, false,
+    ).await;
+    let events = fixture.request(request(), 3).await;
+    assert_eq!(events[1]["delta"], "hello");
+    assert_eq!(events[2]["error"]["code"], "server_is_overloaded");
+    assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.host.selections.lock().unwrap().len(), 2);
     fixture.finish().await;
 }

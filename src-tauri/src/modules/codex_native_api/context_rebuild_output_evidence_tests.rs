@@ -160,6 +160,15 @@ async fn rejected_turn(fixture: &Fixture, delivery: Delivery, request: &Value) -
         return event;
     }
     let response = fixture.post(request, None).await;
+    if matches!(delivery, Delivery::Sse) && response.status().is_success() {
+        let text = response.text().await.unwrap();
+        return text.split("\n\n").filter_map(|frame| {
+            let data = frame.lines().filter_map(|line| line.strip_prefix("data: "))
+                .collect::<Vec<_>>().join("\n");
+            serde_json::from_str::<Value>(&data).ok()
+        }).find(|event| event["type"] == "error")
+            .unwrap_or_else(|| panic!("{delivery:?}: no upstream error in SSE: {text}"));
+    }
     assert!(
         !response.status().is_success(),
         "{delivery:?}: rejected continuation reached upstream"
@@ -223,6 +232,48 @@ fn assert_cipher_owner(fixture: &Fixture, cipher: &str, account: &str) {
         "SELECT account,owner FROM native_opaque_v1 WHERE caller='caller' AND kind='encrypted' AND digest=?1",
         [digest], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
     assert_eq!(owner, (account.into(), format!("owner-{account}")));
+}
+
+#[tokio::test]
+async fn codex_http_continuation_with_unavailable_owner_and_no_verified_history_is_terminal() {
+    for immediate_sse in [false, true] {
+        let fixture = Fixture::new(
+            true,
+            vec![Step::RawEvents(raw_events("a-opaque", Repair::Unindexed)), Step::Complete("a-restored", None)],
+            vec![],
+        ).await;
+        let root = body(vec![message("user", "first")], None, true);
+        completed_turn(&fixture, Delivery::Sse, &root).await;
+        assert_no_replay_state(&fixture);
+        fixture.host.missing_owner_status.store(409, Ordering::SeqCst);
+        fixture.host.removed_a.store(true, Ordering::SeqCst);
+        fixture.host.immediate_sse.store(immediate_sse, Ordering::SeqCst);
+
+        let continuation = body(delta(), Some("a-opaque"), true);
+        let response = client()
+            .post(format!("http://{}/v1/responses", fixture.handle.addr))
+            .header("originator", "Codex Desktop")
+            .bearer_auth("synthetic-caller")
+            .json(&continuation)
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!response.headers().contains_key("retry-after"));
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["error"]["code"], "account_binding_unavailable");
+        assert_eq!(error["error"]["retryable"], false);
+        assert!(error["error"]["message"].as_str().unwrap().contains("Restore access to that account"));
+        assert_eq!(fixture.sent().len(), 1);
+        assert_no_replay_state(&fixture);
+        fixture.assert_owner("a-opaque", "a");
+
+        fixture.host.immediate_sse.store(false, Ordering::SeqCst);
+        let generic_response = fixture.post(&continuation, None).await;
+        assert_eq!(generic_response.status(), StatusCode::CONFLICT);
+        assert_eq!(fixture.sent().len(), 1);
+        fixture.host.removed_a.store(false, Ordering::SeqCst);
+        assert_eq!(completed_turn(&fixture, Delivery::Sse, &continuation).await["id"], "a-restored");
+        fixture.finish().await;
+    }
 }
 
 #[tokio::test]
@@ -443,7 +494,14 @@ async fn output_evidence_repair_does_not_adopt_unknown_input_or_invent_a_missing
         for repair in [Repair::Empty, Repair::Unindexed] {
             let mut fixture = Fixture::new(
                 true,
-                vec![Step::RawEvents(raw_events("a-recovered", repair))],
+                vec![
+                    Step::RawEvents(raw_events("a-recovered", repair)),
+                    Step::RawEvents(vec![json!({"type":"error","status":400,"error":{
+                        "code":"previous_response_not_found",
+                        "message":"Original upstream does not recognize this response",
+                        "param":"previous_response_id"
+                    }})]),
+                ],
                 vec![Step::Complete("unexpected-b", None)],
             )
             .await;
@@ -468,7 +526,7 @@ async fn output_evidence_repair_does_not_adopt_unknown_input_or_invent_a_missing
             assert_eq!(sent[0].account, "a");
             assert_eq!(sent[0].body["input"], request["input"]);
             assert!(sent[0].body.get("previous_response_id").is_none());
-            assert_ne!(identity(&sent[0]).1, json!("client-thread"));
+            assert_eq!(identity(&sent[0]).1, json!("client-thread"));
             fixture.assert_owner("a-recovered", "a");
             let digest = format!(
                 "{:x}",
@@ -485,22 +543,27 @@ async fn output_evidence_repair_does_not_adopt_unknown_input_or_invent_a_missing
             assert_eq!(count, i64::from(complete));
             assert_cipher_owner(&fixture, "observed-a-cipher", "a");
             restart(&mut fixture).await;
-            let unauthorized = body(
+            let unresolved = body(
                 vec![message("user", "delta without its checkpoint")],
                 Some("never-authorized-response"),
                 delivery.streaming(),
             );
-            let error = rejected_turn(&fixture, delivery, &unauthorized).await;
-            // The unknown response is rejected before inspecting its unknown cipher.
+            let error = rejected_turn(&fixture, delivery, &unresolved).await;
+            // Native Responses references are resolved by their upstream, not
+            // inferred from a missing local checkpoint or repaired output.
             assert_eq!(
                 error["error"]["code"], "previous_response_not_found",
                 "{delivery:?}: {error}"
             );
+            assert_eq!(error["error"]["message"], "Original upstream does not recognize this response");
+            assert_eq!(error["error"]["param"], "previous_response_id");
             assert_eq!(
                 fixture.sent().len(),
-                1,
-                "a missing checkpoint must not authorize an incomplete replay"
+                2,
+                "an unknown reference is forwarded once, without automatic replay"
             );
+            assert_eq!(fixture.sent()[1].account, "a");
+            assert_eq!(fixture.sent()[1].body["previous_response_id"], unresolved["previous_response_id"]);
             assert_eq!(replay_state(&fixture), before);
             fixture.finish().await;
         }

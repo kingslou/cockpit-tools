@@ -9,7 +9,7 @@ pub(super) struct Metadata {
     pub parameters: Option<String>,
 }
 
-pub(super) struct Encoded {
+pub(in crate::modules::codex_native_api::identity) struct Encoded {
     manifest: String,
     chunks: Vec<(String, Vec<u8>)>,
     parameters: Option<String>,
@@ -66,6 +66,14 @@ pub(super) fn transcript(
     let Some(raw) = raw else {
         return Ok(None);
     };
+    decode_manifest(connection, caller, &raw).map(Some)
+}
+
+pub fn decode_manifest(
+    connection: &Connection,
+    caller: &str,
+    raw: &str,
+) -> Result<Vec<Value>, ServiceError> {
     let manifest: Vec<String> = serde_json::from_str(&raw).map_err(storage)?;
     let mut result = Vec::with_capacity(manifest.len());
     let mut query = connection
@@ -81,13 +89,35 @@ pub(super) fn transcript(
         }
         result.push(serde_json::from_slice(&bytes).map_err(storage)?);
     }
-    Ok(Some(result))
+    Ok(result)
 }
 
 impl Encoded {
+    /// Partial observations never enter the successful checkpoint tables or
+    /// activate a generation. Share immutable chunks with completed history.
+    pub fn publish_partial(
+        &self,
+        transaction: &Transaction<'_>,
+        binding: &Binding,
+        response: &str,
+    ) -> Result<(), ServiceError> {
+        let inserted = transaction.execute(
+            "INSERT OR IGNORE INTO native_partial_history_v1(caller,response,thread,session,account,owner,manifest,parameters,bytes) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![binding.caller,response,binding.thread_id,binding.session_id,binding.account_id,binding.owner_id,self.manifest,self.parameters,self.bytes as i64],
+        ).map_err(storage)?;
+        if inserted == 0 { return Ok(()); }
+        let mut insert = transaction.prepare_cached("INSERT OR IGNORE INTO native_rebuild_items_v1(caller,digest,body) VALUES(?1,?2,?3)").map_err(storage)?;
+        for (digest, body) in &self.chunks {
+            insert.execute(params![binding.caller,digest,body]).map_err(storage)?;
+        }
+        Ok(())
+    }
+
     /// Serialization, hashing and compression happen before the identity write
     /// lock/transaction. Cancellation still gates publication of all these bytes.
     pub fn prepare(
+        reader: &Connection,
+        caller: &str,
         input: &[Value],
         output: &[Value],
         parameters: Option<&Value>,
@@ -95,6 +125,9 @@ impl Encoded {
         let mut manifest = Vec::new();
         let mut chunks = Vec::new();
         let mut unique = HashSet::new();
+        let mut archived = reader
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM native_rebuild_items_v1 WHERE caller=?1 AND digest=?2)")
+            .map_err(storage)?;
         let parameters = parameters
             .map(serde_json::to_string)
             .transpose()
@@ -118,7 +151,13 @@ impl Encoded {
                 hot.push_str(std::str::from_utf8(&raw).map_err(storage)?);
             }
             let digest = format!("{:x}", Sha256::digest(&raw));
-            if unique.insert(digest.clone()) {
+            // Chunks are immutable and shared by completed and partial history.
+            // Only compress bytes that are not already durable for this caller.
+            if unique.insert(digest.clone())
+                && !archived
+                    .query_row(params![caller, digest], |row| row.get::<_, bool>(0))
+                    .map_err(storage)?
+            {
                 chunks.push((
                     digest.clone(),
                     zstd::stream::encode_all(raw.as_slice(), 1).map_err(storage)?,
@@ -179,5 +218,60 @@ impl Encoded {
             transaction.execute("INSERT OR IGNORE INTO native_rebuild_checkpoints_v1(caller,response,thread,account,generation,transcript,bytes,created,parameters) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![binding.caller,response,thread,binding.account_id,generation.id,raw,self.bytes as i64,timestamp(),self.parameters]).map_err(storage)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_preparation_compresses_only_new_chunks_for_the_current_caller() {
+        let connection = Connection::open_in_memory().unwrap();
+        super::super::initialize(&connection).unwrap();
+        let prefix = serde_json::json!({"type": "message", "content": "x".repeat(1024 * 1024)});
+        let tail = serde_json::json!({"type": "message", "content": "next"});
+        let first = Encoded::prepare(&connection, "first", std::slice::from_ref(&prefix), &[], None)
+            .unwrap();
+        let [(prefix_digest, prefix_body)] = first.chunks.as_slice() else {
+            panic!("the first observation must contain one new chunk");
+        };
+        connection
+            .execute(
+                "INSERT INTO native_rebuild_items_v1(caller,digest,body) VALUES(?1,?2,?3)",
+                params!["first", prefix_digest, prefix_body],
+            )
+            .unwrap();
+
+        let input = [prefix.clone(), prefix];
+        let encoded = Encoded::prepare(&connection, "first", &input, std::slice::from_ref(&tail), None)
+            .unwrap();
+        assert_eq!(encoded.chunks.len(), 1, "only the new tail needs compression");
+        let (tail_digest, tail_body) = &encoded.chunks[0];
+        connection
+            .execute(
+                "INSERT INTO native_rebuild_items_v1(caller,digest,body) VALUES(?1,?2,?3)",
+                params!["first", tail_digest, tail_body],
+            )
+            .unwrap();
+        let foreign = Encoded::prepare(&connection, "other", &input, std::slice::from_ref(&tail), None)
+            .unwrap();
+        assert_eq!(foreign.chunks.len(), 2);
+        connection
+            .execute(
+                "INSERT INTO native_rebuild_history_v1(caller,response,thread,account,generation,manifest)
+                 VALUES('first','response','thread','account','generation',?1)",
+                params![encoded.manifest],
+            )
+            .unwrap();
+        assert_eq!(
+            transcript(&connection, "first", Some("thread"), "response")
+                .unwrap()
+                .unwrap(),
+            [input[0].clone(), input[1].clone(), tail],
+        );
+        assert!(transcript(&connection, "other", Some("thread"), "response")
+            .unwrap()
+            .is_none());
     }
 }

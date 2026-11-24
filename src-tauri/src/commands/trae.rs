@@ -3,7 +3,7 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 
 use crate::models::trae::{TraeAccount, TraeOAuthStartResponse};
-use crate::modules::{logger, trae_account, trae_oauth};
+use crate::modules::{logger, trae_account, trae_auto_checkin, trae_oauth};
 
 fn resolve_trae_refresh_protection_map(
     accounts: &[TraeAccount],
@@ -12,8 +12,10 @@ fn resolve_trae_refresh_protection_map(
 }
 
 #[tauri::command]
-pub fn list_trae_accounts() -> Result<Vec<TraeAccount>, String> {
-    trae_account::list_accounts_checked()
+pub async fn list_trae_accounts() -> Result<Vec<TraeAccount>, String> {
+    tauri::async_runtime::spawn_blocking(trae_account::list_accounts_checked)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -338,6 +340,15 @@ pub async fn inject_trae_account(
     account_id: String,
     platform_id: Option<String>,
 ) -> Result<String, String> {
+    switch_trae(app, account_id, platform_id, false).await
+}
+
+pub(crate) async fn switch_trae(
+    app: AppHandle,
+    account_id: String,
+    platform_id: Option<String>,
+    require_binding: bool,
+) -> Result<String, String> {
     let platform = trae_account::TraePlatformKind::parse(platform_id.as_deref())?;
     let platform_key = platform.provider_key();
     let platform_label = platform.display_name();
@@ -413,6 +424,9 @@ pub async fn inject_trae_account(
             None,
             Some(false),
         ) {
+            if require_binding {
+                return Err(err);
+            }
             logger::log_warn(&format!(
                 "更新 {} 默认实例绑定账号失败: {}",
                 platform_label, err
@@ -427,16 +441,15 @@ pub async fn inject_trae_account(
         {
             Ok(_) => None,
             Err(err) => {
-                if err.starts_with("APP_PATH_NOT_FOUND:")
+                if err.starts_with("APP_PATH_MISSING_AFTER_SWITCH:")
                     || err.contains("启动 Trae 失败")
                     || (err.contains("启动 ") && err.contains("失败"))
                 {
                     logger::log_warn(&format!("{} 默认实例启动失败: {}", platform_label, err));
-                    if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("APP_PATH_NOT_FOUND:")
-                    {
+                    if err.starts_with("APP_PATH_MISSING_AFTER_SWITCH:") {
                         let _ = app.emit(
                             "app:path_missing",
-                            serde_json::json!({ "app": platform_key, "retry": { "kind": "default" } }),
+                            serde_json::json!({ "app": platform_key, "retry": { "kind": "launchOnly" } }),
                         );
                     }
                     Some(err)
@@ -500,8 +513,8 @@ pub async fn inject_trae_account(
 #[tauri::command]
 pub async fn get_trae_checkin_status(
     account_id: String,
-    device_id: String,
 ) -> Result<trae_account::CheckinStatusResult, String> {
+    let device_id = trae_auto_checkin::ensure_device_id_persisted(account_id.clone()).await?;
     trae_account::get_trae_checkin_status(&account_id, &device_id).await
 }
 
@@ -509,7 +522,64 @@ pub async fn get_trae_checkin_status(
 #[tauri::command]
 pub async fn claim_trae_checkin(
     account_id: String,
-    device_id: String,
 ) -> Result<trae_account::CheckinStatusResult, String> {
+    let device_id = trae_auto_checkin::ensure_device_id_persisted(account_id.clone()).await?;
     trae_account::claim_trae_checkin(&account_id, &device_id).await
+}
+
+// ============ 自动签到命令 ============
+
+#[tauri::command]
+pub async fn get_trae_auto_checkin_config() -> Result<trae_auto_checkin::TraeAutoCheckinConfig, String> {
+    tauri::async_runtime::spawn_blocking(trae_auto_checkin::get_config_checked)
+        .await
+        .map_err(|error| format!("自动签到配置任务失败: {error}"))?
+}
+
+#[tauri::command]
+pub async fn migrate_trae_auto_checkin_config(
+    legacy_config: trae_auto_checkin::TraeAutoCheckinConfig,
+) -> Result<trae_auto_checkin::TraeAutoCheckinConfig, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        trae_auto_checkin::migrate_config_if_missing(&legacy_config)
+    })
+    .await
+    .map_err(|error| format!("自动签到配置任务失败: {error}"))?
+}
+
+#[tauri::command]
+pub async fn save_trae_auto_checkin_config(
+    config: trae_auto_checkin::TraeAutoCheckinConfig,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || trae_auto_checkin::save_config(&config))
+        .await
+        .map_err(|error| format!("自动签到配置任务失败: {error}"))?
+}
+
+#[tauri::command]
+pub async fn get_trae_auto_checkin_logs(
+    retry: Option<bool>,
+) -> Result<
+    crate::modules::wakeup_history_store::HistoryRead<
+        crate::modules::trae_auto_checkin::TraeAutoCheckinLogRecord,
+    >,
+    String,
+> {
+    tauri::async_runtime::spawn_blocking(move || {
+        trae_auto_checkin::get_logs_checked(retry.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| format!("签到历史任务失败: {error}"))?
+}
+
+#[tauri::command]
+pub async fn clear_trae_auto_checkin_logs() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(trae_auto_checkin::clear_logs)
+        .await
+        .map_err(|error| format!("签到历史任务失败: {error}"))?
+}
+
+#[tauri::command]
+pub async fn run_trae_auto_checkin_now(app: AppHandle, force: bool) -> Result<String, String> {
+    trae_auto_checkin::run_trae_auto_checkin_cycle_if_needed(&app, force).await
 }

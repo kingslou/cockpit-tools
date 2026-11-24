@@ -1,12 +1,15 @@
 import buildConfig from '../../build-config.json';
+import { useEffect, useState } from 'react';
 import { UnlockFireworksOverlay } from '../components/UnlockFireworksOverlay';
 import { SettingsAccountTransferSection } from '../components/SettingsAccountTransferSection';
 import { SettingsWebdavSyncSection } from '../components/SettingsWebdavSyncSection';
 import { SettingsInstanceCleanupSection } from '../components/SettingsInstanceCleanupSection';
+import { AntigravityMenuBarQuotaSelect } from '../components/AntigravityMenuBarQuotaSelect';
+import { CodexProxyDirectHosts } from '../components/codex/CodexProxyDirectHosts';
+import { SingleSelectDropdown } from '../components/SingleSelectDropdown';
 import './settings/Settings.css';
 import { Github, User, Rocket, Save, AlertCircle, RefreshCw, Heart, MessageSquare, FileText, Download, X } from 'lucide-react';
-import type { PlatformId } from '../types/platform';
-import type { useSettingsPageController } from "./SettingsPage";
+import type { MenuBarQuotaPlatform, useSettingsPageController } from "./SettingsPage";
 import { SettingsGeneralPanel } from "./SettingsGeneralPanel";
 
 
@@ -31,7 +34,10 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     handleDownloadReleaseVersion,
     handleOpenReleaseHistory,
     handleSaveNetworkConfig,
+    menuBarQuotaDraftLayout,
     menuBarQuotaDraftPlatform,
+    menuBarAntigravityAccounts,
+    menuBarAntigravityMetricDraft,
     menuBarQuotaDraftShowPrefix,
     menuBarQuotaModalMode,
     menuBarQuotaModalOpen,
@@ -57,7 +63,9 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     setGlobalProxyEnabled,
     setGlobalProxyNoProxy,
     setGlobalProxyUrl,
+    setMenuBarQuotaDraftLayout,
     setMenuBarQuotaDraftPlatform,
+    setMenuBarAntigravityMetricDraft,
     setMenuBarQuotaDraftShowPrefix,
     setReportEnabled,
     setReportPort,
@@ -71,6 +79,10 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     wsEnabled,
     wsPort,
   } = props;
+  const [dataVisited, setDataVisited] = useState(activeTab === 'data');
+  useEffect(() => {
+    if (activeTab === 'data') setDataVisited(true);
+  }, [activeTab]);
   return (
     <main className="main-content">
       <div className="page-tabs-row settings-page-tabs-row">
@@ -109,12 +121,12 @@ export function SettingsPageView(props: SettingsPageViewProps) {
         {/* === General Tab === */}
         {activeTab === 'general' && <SettingsGeneralPanel {...props} />}
 
-        {activeTab === 'data' && (
-          <>
+        {(dataVisited || activeTab === 'data') && (
+          <div hidden={activeTab !== 'data'}>
             <SettingsInstanceCleanupSection />
             <SettingsAccountTransferSection />
             <SettingsWebdavSyncSection />
-          </>
+          </div>
         )}
 
         {/* === Network Tab === */}
@@ -200,6 +212,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
                     <input
                       type="checkbox"
                       checked={reportEnabled}
+                      disabled={networkSaving}
                       onChange={(e) => setReportEnabled(e.target.checked)}
                     />
                     <span className="slider"></span>
@@ -213,7 +226,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
                     <div className="row-label">
                       <div className="row-title">{t('settings.network.reportPort')}</div>
                       <div className="row-desc">
-                        {t('settings.network.reportPortDesc').replace('{port}', String(reportDefaultPort))}
+                        {t('settings.network.reportPortDesc', { port: reportDefaultPort })}
                       </div>
                     </div>
                     <div className="row-control">
@@ -221,6 +234,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
                         type="number"
                         className="settings-input"
                         value={reportPort}
+                        disabled={networkSaving}
                         onChange={(e) => setReportPort(e.target.value)}
                         placeholder={String(reportDefaultPort)}
                         min="1024"
@@ -239,12 +253,14 @@ export function SettingsPageView(props: SettingsPageViewProps) {
                         type="text"
                         className="settings-input"
                         value={reportToken}
+                        disabled={networkSaving}
                         onChange={(e) => setReportToken(e.target.value)}
                         placeholder="change-this-token"
                       />
                       <button
                         className="btn btn-secondary"
                         onClick={() => setReportToken(generateReportToken())}
+                        disabled={networkSaving}
                         type="button"
                       >
                         {t('settings.network.generateToken')}
@@ -259,9 +275,10 @@ export function SettingsPageView(props: SettingsPageViewProps) {
                         <div className="row-desc">
                           {reportActualPort === parseInt(reportPort, 10)
                             ? t('settings.network.portNormal')
-                            : t('settings.network.portFallback')
-                                .replace('{configured}', reportPort)
-                                .replace('{actual}', String(reportActualPort))}
+                            : t('settings.network.portFallback', {
+                                configured: reportPort,
+                                actual: reportActualPort,
+                              })}
                         </div>
                       </div>
                       <div className="row-control">
@@ -270,13 +287,13 @@ export function SettingsPageView(props: SettingsPageViewProps) {
                           fontSize: '14px',
                           color: reportActualPort === parseInt(reportPort, 10) ? 'var(--accent)' : 'var(--warning, #f59e0b)',
                         }}>
-                          http://0.0.0.0:{reportActualPort}
+                          {reportActualPort}
                         </span>
                       </div>
                     </div>
                   )}
 
-                  <div className="settings-row" style={{ animation: 'fadeUp 0.3s ease both' }}>
+                  {reportRawPreviewUrl && <div className="settings-row" style={{ animation: 'fadeUp 0.3s ease both' }}>
                     <div className="row-label">
                       <div className="row-title">{t('settings.network.reportUrlPreview')}</div>
                       <div className="row-desc">
@@ -294,11 +311,17 @@ export function SettingsPageView(props: SettingsPageViewProps) {
                         color: 'var(--text-secondary)',
                         wordBreak: 'break-all',
                       }}>
-                        <span>{`${t('settings.network.reportUrlRaw')}: ${reportRawPreviewUrl}`}</span>
-                        <span>{`${t('settings.network.reportUrlRendered')}: ${reportRenderedPreviewUrl}`}</span>
+                        <a href={reportRawPreviewUrl} onClick={(event) => {
+                          event.preventDefault();
+                          openLink(reportRawPreviewUrl);
+                        }}>{`${t('settings.network.reportUrlRaw')}: ${reportRawPreviewUrl}`}</a>
+                        <a href={reportRenderedPreviewUrl} onClick={(event) => {
+                          event.preventDefault();
+                          openLink(reportRenderedPreviewUrl);
+                        }}>{`${t('settings.network.reportUrlRendered')}: ${reportRenderedPreviewUrl}`}</a>
                       </div>
                     </div>
-                  </div>
+                  </div>}
 
                   <div className="settings-row" style={{ animation: 'fadeUp 0.3s ease both' }}>
                     <div className="row-label">
@@ -364,6 +387,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
                   </div>
                 </>
               )}
+              <div className="settings-row"><CodexProxyDirectHosts /></div>
             </div>
             
             {needsRestart && (
@@ -466,7 +490,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
               
               
               <button className="credit-item" onClick={() => openLink('https://github.com/jlcodes99/cockpit-tools')}>
-                <div className="credit-icon" style={{ color: '#0f172a' }}><Github size={24} /></div>
+                <div className="credit-icon" style={{ color: 'var(--text-primary)' }}><Github size={24} /></div>
                 <h3>{t('settings.about.github')}</h3>
                 <p>cockpit-tools</p>
               </button>
@@ -510,51 +534,115 @@ export function SettingsPageView(props: SettingsPageViewProps) {
               <p className="settings-menu-bar-quota-modal-desc">
                 {t(
                   'settings.general.menuBarQuotaModalDesc',
-                  '以下为菜单栏额度的专属选项：跟随所选平台当前账号。Codex 当前为 API 服务时显示「API + 池剩余%」；API Key 账号显示「API + 剩余额度」；普通账号显示邮箱前缀与剩余%（多条取最低；低红、中橙、高绿）。'
+                  '跟随所选平台当前账号，显示可用窗口期的剩余额度；颜色由最低剩余额度决定。Codex API 服务 / API Key 账号始终显示 API 标签。'
                 )}
               </p>
               <div className="settings-menu-bar-quota-modal-field">
-                <label className="settings-menu-bar-quota-modal-label" htmlFor="menu-bar-quota-platform">
+                <span className="settings-menu-bar-quota-modal-label">
                   {t('settings.general.menuBarQuotaPlatform', '额度账号平台')}
-                </label>
+                </span>
                 <p className="settings-menu-bar-quota-modal-field-desc">
                   {t(
                     'settings.general.menuBarQuotaPlatformDesc',
                     '跟随该平台当前正在使用的账号，刷新或切换后自动更新'
                   )}
                 </p>
-                <select
-                  id="menu-bar-quota-platform"
-                  className="settings-select settings-menu-bar-quota-modal-select"
+                <SingleSelectDropdown
+                  className="settings-dropdown settings-menu-bar-quota-modal-select"
                   value={menuBarQuotaDraftPlatform}
-                  onChange={(e) => setMenuBarQuotaDraftPlatform(e.target.value as PlatformId)}
-                >
-                  {menuBarQuotaPlatformOptions.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
+                  options={menuBarQuotaPlatformOptions.map((option) => ({
+                    value: option.value,
+                    label: option.label,
+                  }))}
+                  onChange={(nextValue) =>
+                    setMenuBarQuotaDraftPlatform(nextValue as MenuBarQuotaPlatform)
+                  }
+                  ariaLabel={t('settings.general.menuBarQuotaPlatform', '额度账号平台')}
+                />
               </div>
               <div className="settings-menu-bar-quota-modal-field">
-                <label className="settings-menu-bar-quota-modal-label" htmlFor="menu-bar-quota-prefix">
+                <span className="settings-menu-bar-quota-modal-label">
+                  {t('settings.general.menuBarQuotaLayout', '额度布局')}
+                </span>
+                <p className="settings-menu-bar-quota-modal-field-desc">
+                  {t(
+                    'settings.general.menuBarQuotaLayoutDesc',
+                    '横向单行使用较大字体；紧凑双行同时展示两种窗口期剩余额度，节省菜单栏占用空间，仅有一个窗口期时回落为横向单行。'
+                  )}
+                </p>
+                <SingleSelectDropdown
+                  className="settings-dropdown settings-menu-bar-quota-modal-select"
+                  value={menuBarQuotaDraftLayout}
+                  options={[
+                    { value: 'horizontal', label: t('settings.general.menuBarQuotaLayoutHorizontal', '横向单行') },
+                    { value: 'stacked', label: t('settings.general.menuBarQuotaLayoutStacked', '紧凑双行') },
+                  ]}
+                  onChange={(value) => setMenuBarQuotaDraftLayout(value === 'stacked' ? 'stacked' : 'horizontal')}
+                  ariaLabel={t('settings.general.menuBarQuotaLayout', '额度布局')}
+                />
+                <div className="settings-menu-bar-quota-previews">
+                  {(['horizontal', 'stacked'] as const).map((layout) => (
+                    <label
+                      key={layout}
+                      className={`settings-menu-bar-quota-preview${menuBarQuotaDraftLayout === layout ? ' is-selected' : ''}`}
+                    >
+                      <input
+                        type="radio"
+                        name="menu-bar-quota-layout"
+                        value={layout}
+                        checked={menuBarQuotaDraftLayout === layout}
+                        onChange={() => setMenuBarQuotaDraftLayout(layout)}
+                        aria-label={layout === 'horizontal'
+                          ? t('settings.general.menuBarQuotaLayoutHorizontal', '横向单行')
+                          : t('settings.general.menuBarQuotaLayoutStacked', '紧凑双行')}
+                      />
+                      <div className="settings-menu-bar-quota-preview-bar" aria-hidden="true">
+                        <span className="settings-menu-bar-quota-preview-icon" />
+                        <span className={`settings-menu-bar-quota-preview-values ${layout}`}>
+                          <span className="settings-menu-bar-quota-preview-window"><span>5h</span> <span>36%</span></span>
+                          {layout === 'horizontal' && <span> · </span>}
+                          <span className="settings-menu-bar-quota-preview-window"><span>{t('codex.localAccess.quotaPool.weeklyShort', '周')}</span> <span>64%</span></span>
+                        </span>
+                      </div>
+                    </label>
+                  ))}
+                </div>
+                <p className="settings-menu-bar-quota-modal-field-desc">
+                  {t('settings.general.menuBarQuotaLayoutPreview', '布局示意，额度为示例数据')}
+                </p>
+              </div>
+              {menuBarQuotaDraftPlatform === 'antigravity' && (
+                <div className="settings-menu-bar-quota-modal-field">
+                  <span className="settings-menu-bar-quota-modal-label">
+                    {t('settings.general.menuBarAntigravityMetric')}
+                  </span>
+                  <AntigravityMenuBarQuotaSelect
+                    accounts={menuBarAntigravityAccounts}
+                    value={menuBarAntigravityMetricDraft}
+                    onChange={setMenuBarAntigravityMetricDraft}
+                  />
+                </div>
+              )}
+              <div className="settings-menu-bar-quota-modal-field">
+                <span className="settings-menu-bar-quota-modal-label">
                   {t('settings.general.menuBarAccountPrefix', '显示账号邮箱前 4 位')}
-                </label>
+                </span>
                 <p className="settings-menu-bar-quota-modal-field-desc">
                   {t(
                     'settings.general.menuBarAccountPrefixDesc',
                     '仅普通账号：关闭后不显示邮箱前缀。Codex API 服务 / API Key 仍会显示 API 标签'
                   )}
                 </p>
-                <select
-                  id="menu-bar-quota-prefix"
-                  className="settings-select settings-menu-bar-quota-modal-select"
+                <SingleSelectDropdown
+                  className="settings-dropdown settings-menu-bar-quota-modal-select"
                   value={menuBarQuotaDraftShowPrefix ? 'true' : 'false'}
-                  onChange={(e) => setMenuBarQuotaDraftShowPrefix(e.target.value === 'true')}
-                >
-                  <option value="true">{t('common.enable', '启用')}</option>
-                  <option value="false">{t('common.disable', '停用')}</option>
-                </select>
+                  options={[
+                    { value: 'true', label: t('common.enable', '启用') },
+                    { value: 'false', label: t('common.disable', '停用') },
+                  ]}
+                  onChange={(nextValue) => setMenuBarQuotaDraftShowPrefix(nextValue === 'true')}
+                  ariaLabel={t('settings.general.menuBarAccountPrefix', '显示账号邮箱前 4 位')}
+                />
               </div>
             </div>
             <div className="modal-footer">

@@ -1,6 +1,8 @@
 # 定制版的后续更新与备份
 
-当前定制基于上游 v1.3.70（`7fa0a092df0f1f1070019782e8608e441a6dda09`），
+当前定制已合入上游 v1.4.2 及后续 main（`6fb8221f5d0104fc18bce65ed6c82d7d7e75afea`）。
+2026-11-24 的源码合并前备份为 `codex/backup-before-main-20261124`（`180a2de`），
+合并范围与验证状态见 [本次合并记录](UPSTREAM_MERGE_20261124.md)。
 维护分支为 `codex/fix-agentrouter-client-headers`。
 `origin` 指向 `https://github.com/jlcodes99/cockpit-tools.git`。
 `fork` 指向自己的 `https://github.com/kingslou/cockpit-tools.git`，
@@ -8,8 +10,9 @@
 
 ## 必须保留的三项定制
 
-1. AgentRouter 请求转发保留真实客户端的 `User-Agent` 和 `Originator`，仅对
-   `agentrouter.org` 生效，同时保持供应商 API Key 与客户端凭据隔离。
+1. AgentRouter 请求转发保留真实客户端的 `User-Agent` 和 `Originator`，同时保持
+   供应商 API Key 与客户端凭据隔离。当前复用上游 Rust 原生网关的通用透传实现；
+   旧版仅针对 `agentrouter.org` 的 Go 补丁已随上游网关替换而移除。
 2. `build-config.json` 的 `promotionsEnabled` 为 `false`，前后端屏蔽推广、
    赞助商线路同步以及旧广告缓存。
 3. `automaticUpdatesEnabled` 为 `false`，关闭自动检查、推送、下载和升级说明弹窗，
@@ -27,7 +30,7 @@ git switch codex/fix-agentrouter-client-headers
 git status --short
 
 # 每次使用新的备份分支名；保留合并前的提交，便于回退。
-git branch backup/custom-before-upgrade-20261016
+git branch codex/backup-before-upgrade-YYYYMMDD
 
 # 当前仓库最初为浅克隆；首次升级时补齐上游历史。
 git rev-parse --is-shallow-repository
@@ -84,7 +87,7 @@ git push fork codex/fix-agentrouter-client-headers
 合并前的备份分支可用于建立单独目录复查或构建旧源码：
 
 ```powershell
-git worktree add ../cockpit-tools-before-upgrade backup/custom-before-upgrade-20261016
+git worktree add ../cockpit-tools-before-upgrade codex/backup-before-main-20261124
 ```
 
 程序回退优先使用之前保存的安装包。程序数据格式可能随上游版本改变，

@@ -5,9 +5,7 @@ use futures_util::StreamExt;
 use tokio_tungstenite::{
     tungstenite::{
         handshake::{client::generate_key, derive_accept_key},
-        protocol::{Role, WebSocketConfig},
     },
-    WebSocketStream,
 };
 
 use super::{
@@ -15,14 +13,51 @@ use super::{
     lifecycle::{stopping_error, StopSignal},
 };
 
+#[cfg(test)]
+#[path = "transport_unsent_dispatch_tests.rs"]
+mod unsent_dispatch_tests;
+
 pub(super) async fn connect_websocket(
+    route: &Route,
+    url: &str,
+    headers: HeaderMap,
+    max_message_bytes: usize,
+    timeout: std::time::Duration,
+    stop: StopSignal,
+) -> Result<(super::websocket_io::UpstreamSocket, HeaderMap), ServiceError> {
+    connect_websocket_tracked(
+        route,
+        url,
+        headers,
+        max_message_bytes,
+        super::contract::ExecutionPolicy::default().websocket_fragment_timeout,
+        timeout,
+        stop,
+        |_| {},
+    )
+    .await
+}
+
+/// Call the tracker only after local validation and when the network future is
+/// actually polled. The caller can discard a proven unsent connect failure.
+pub(super) async fn connect_websocket_tracked(
     route: &Route,
     url: &str,
     mut headers: HeaderMap,
     max_message_bytes: usize,
+    fragment_timeout: std::time::Duration,
     timeout: std::time::Duration,
     mut stop: StopSignal,
-) -> Result<(WebSocketStream<reqwest::Upgraded>, HeaderMap), ServiceError> {
+    on_dispatch: impl FnOnce(&HeaderMap),
+) -> Result<(super::websocket_io::UpstreamSocket, HeaderMap), ServiceError> {
+    if route.chatgpt_plan {
+        return Err(ServiceError::new(
+            400,
+            "subscription_sharing_unsupported_capability",
+            "ChatGPT plan accounts support HTTP Responses inference only",
+        )
+        .with_upstream_not_sent(true));
+    }
     let url = url
         .strip_prefix("wss://")
         .map(|v| format!("https://{v}"))
@@ -30,6 +65,7 @@ pub(super) async fn connect_websocket(
         .unwrap_or_else(|| url.to_owned());
     // Proxy credentials belong to the selected HTTP client, never the origin.
     headers.remove(header::PROXY_AUTHORIZATION);
+    headers.insert(header::SEC_WEBSOCKET_EXTENSIONS, axum::http::HeaderValue::from_static(super::websocket_io::OFFER));
     let deadline = tokio::time::Instant::now() + timeout;
     let key = generate_key();
     let expected = derive_accept_key(key.as_bytes());
@@ -42,13 +78,35 @@ pub(super) async fn connect_websocket(
         .header(header::UPGRADE, "websocket")
         .header(header::SEC_WEBSOCKET_VERSION, "13")
         .header(header::SEC_WEBSOCKET_KEY, key);
+    let (client, request) = request.build_split();
+    let request = request.map_err(|error| {
+        super::diagnostics::transport_failure(
+            502,
+            "websocket_request_invalid",
+            "Unable to prepare the upstream WebSocket request",
+            &error,
+        )
+        .with_upstream_not_sent(true)
+    })?;
     let response = tokio::select! {
+        biased;
         _ = stop.wait() => return Err(stopping_error()),
-        result = tokio::time::timeout_at(deadline, request.send()) => result
+        result = tokio::time::timeout_at(deadline, async {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ServiceError::new(504,"websocket_connect_timeout","Upstream WebSocket connection timed out"));
+            }
+            on_dispatch(request.headers());
+            client.execute(request).await.map_err(|error| {
+                let not_sent = error.is_connect() || error.is_builder();
+                super::diagnostics::transport_failure(502,"websocket_connect_failed","Unable to establish the upstream WebSocket", &error)
+                    .with_upstream_not_sent(not_sent)
+            })
+        }) => result
             .map_err(|_| ServiceError::new(504,"websocket_connect_timeout","Upstream WebSocket connection timed out"))?
-            .map_err(|_| ServiceError::new(502,"websocket_connect_failed","Unable to establish the upstream WebSocket"))?,
+            ?,
     };
     if response.status() != axum::http::StatusCode::SWITCHING_PROTOCOLS {
+        let response = super::http_compression::decode_response(response)?;
         let status = response.status().as_u16();
         let header_challenge = response
             .headers()
@@ -73,11 +131,12 @@ pub(super) async fn connect_websocket(
                         "Upstream error response exceeds its size limit",
                     ))
                 }
-                Some(Err(_)) => {
-                    return Err(ServiceError::new(
+                Some(Err(error)) => {
+                    return Err(super::diagnostics::transport_failure(
                         status,
                         "websocket_upstream_rejected",
                         "Unable to read the upstream error response",
+                        &error,
                     ))
                 }
                 None => break,
@@ -91,7 +150,7 @@ pub(super) async fn connect_websocket(
         } else {
             (status, None)
         };
-        let retry_after = retry_after.max(grok_wait);
+        let retry_after = retry_after.max(grok_wait).max(super::events::retry_after_event(&body));
         let (mut message, scope) =
             super::diagnostics::upstream_error_metadata_status(status, &body);
         if header_challenge {
@@ -99,7 +158,8 @@ pub(super) async fn connect_websocket(
         }
         return Err(ServiceError::new(
             status,
-            if !header_challenge && super::upstream_errors::request_fault(status, &body) {
+            if !header_challenge && super::quota_exhaustion::code(&body).is_none()
+                && super::upstream_errors::request_fault(status, &body) {
                 super::upstream_errors::REQUEST_SCOPED
             } else if super::upstream_errors::model_unavailable(status, &body, &route.model) {
                 "upstream_model_unavailable"
@@ -136,13 +196,10 @@ pub(super) async fn connect_websocket(
         _ = stop.wait() => return Err(stopping_error()),
         result = tokio::time::timeout_at(deadline, response.upgrade()) => result
             .map_err(|_| ServiceError::new(504,"websocket_connect_timeout","Upstream WebSocket upgrade timed out"))?
-            .map_err(|_| ServiceError::new(502,"websocket_connect_failed","Unable to upgrade the upstream connection"))?,
+            .map_err(|error| super::diagnostics::transport_failure(502,"websocket_connect_failed","Unable to upgrade the upstream connection", &error))?,
     };
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(max_message_bytes))
-        .max_frame_size(Some(max_message_bytes));
-    Ok((
-        WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await,
-        headers,
-    ))
+    let extensions = super::websocket_io::negotiated(&headers)?;
+    let socket = yawc::WebSocket::from_stream_with_extensions(upgraded, yawc::Role::Client, extensions.as_deref(), super::websocket_io::options(max_message_bytes, fragment_timeout))
+        .map_err(|error| super::diagnostics::transport_failure(502, "invalid_websocket_handshake", "Invalid WebSocket compression negotiation", &error))?;
+    Ok((super::websocket_io::Socket::new(socket), headers))
 }

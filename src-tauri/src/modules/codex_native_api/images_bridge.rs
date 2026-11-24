@@ -70,6 +70,12 @@ pub(crate) async fn responses(
     if selected.route.chatgpt {
         return http::dispatch_selected(state, input, selected, route_request).await;
     }
+    if let Err(error) = super::super::reasoning_policy::check_external_images(
+        &state, &input.caller, &input.body,
+    ).await {
+        input.tracker.fail(&error).await;
+        return Err(error);
+    }
     if external_history_is_opaque(&input.body, &input.headers) {
         let error=ServiceError::new(409,"continuation_not_supported","An external Images source needs the complete prompt and input images; opaque Responses continuation is not supported");
         input.tracker.fail(&error).await;
@@ -158,7 +164,7 @@ async fn collect(
     let sse = is_sse(upstream.headers());
     let bytes = execution.read_bounded(upstream).await?;
     let mut images = if sse {
-        let mut decoder = SseDecoder::new(execution.state.options.max_response_bytes);
+        let mut decoder = SseDecoder::new(execution.event_limit());
         let mut events = decoder.push(&bytes)?;
         events.extend(decoder.finish()?);
         if decoder.has_partial_event() {
@@ -184,7 +190,7 @@ async fn collect(
         &execution.state,
         &mut images,
         ImageResponseFormat::Base64,
-        execution.state.options.max_response_bytes,
+        execution.response_limit(),
         execution.asset_budget(),
     )
     .await?;
@@ -283,6 +289,7 @@ fn prepare_request(body: &Value) -> Result<ImageRequest, ServiceError> {
         for name in [
             "model",
             "size",
+            "complexity",
             "quality",
             "background",
             "output_format",

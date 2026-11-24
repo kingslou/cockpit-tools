@@ -1,358 +1,20 @@
 // Codex Local Access：Gateway process lifecycle, runtime snapshots and usage accounting。
 // 通过 include! 保持原 modules::codex_local_access 作用域和私有调用关系。
 async fn ensure_gateway_matches_runtime_once_locked() -> Result<(), String> {
-    let (collection, running, actual_port, actual_bind_host, actual_fingerprint, stale_task) = {
+    let collection = {
         let mut runtime = gateway_runtime().lock().await;
         let _ = refresh_gateway_process_status(&mut runtime);
-        let stale_task = if !runtime.running {
-            runtime.task.take()
-        } else {
-            None
-        };
-        (
-            runtime.collection.clone(),
-            runtime.running,
-            runtime.actual_port,
-            runtime.actual_bind_host.clone(),
-            runtime.sidecar_config_fingerprint.clone(),
-            stale_task,
-        )
+        runtime.collection.clone()
     };
-
-    if let Some(task) = stale_task {
-        let _ = task.await;
-    }
-
     let Some(collection) = collection else {
         stop_gateway_locked_for_reason("collection_removed").await;
         return Ok(());
     };
-
     if !local_access_gateway_should_run(&collection) {
         stop_gateway_locked_for_reason("service_disabled_or_empty_pool").await;
         return Ok(());
     }
-
-    if collection_gateway_mode(&collection) == CodexLocalAccessGatewayMode::Native {
-        return ensure_native_gateway_locked(&collection).await;
-    }
-
-    let bind_host = bind_host_for_collection(&collection);
-
-    let preparation_total = effective_sidecar_account_ids(&collection).len();
-    let preparation_guard = GatewayPreparationGuard::begin(preparation_total);
-    let launch_config = match prepare_sidecar_launch_config(
-        &collection,
-        preparation_guard.context(preparation_total),
-    )
-    .await
-    {
-        Ok(config) => config,
-        Err(error) if error == GATEWAY_PREPARATION_CANCELLED => {
-            logger::log_codex_api_info(
-                "[CodexLocalAccess] API 服务账号准备已被新的启动/停止操作取消",
-            );
-            return Ok(());
-        }
-        Err(error) => {
-            let preserve_running = error == UNRESOLVED_PUBLIC_API_KEYS
-                && running
-                && can_preserve_gateway_for_key_recovery(&collection).await;
-            if running && !preserve_running {
-                stop_gateway_locked_for_reason("configuration_preparation_failed").await;
-            }
-            let mut runtime = gateway_runtime().lock().await;
-            runtime.last_error = Some(error.clone());
-            return Err(error);
-        }
-    };
-    if running
-        && actual_port == Some(collection.port)
-        && actual_bind_host.as_deref() == Some(bind_host)
-        && actual_fingerprint.as_deref() == Some(launch_config.fingerprint.as_str())
-    {
-        let mut runtime = gateway_runtime().lock().await;
-        return finish_public_key_preparation(&mut runtime, launch_config.pending_public_accounts);
-    }
-    if running {
-        log_gateway_mode_info(
-            CodexLocalAccessGatewayMode::Sidecar,
-            format!(
-                "API 服务网关配置已变化，准备重启: mode=sidecar port={}->{} bind={}->{} config_changed={}",
-                actual_port
-                    .map(|port| port.to_string())
-                    .unwrap_or_else(|| "-".to_string()),
-                collection.port,
-                actual_bind_host.as_deref().unwrap_or("-"),
-                bind_host,
-                actual_fingerprint.as_deref() != Some(launch_config.fingerprint.as_str())
-            ),
-        );
-    }
-
-    let stopped_endpoint = if running
-        && actual_port == Some(collection.port)
-        && actual_bind_host.as_deref() == Some(bind_host)
-    {
-        match retire_gateway_sidecar().await? {
-            Some(endpoint) => Some(endpoint),
-            None => {
-                let (endpoint, result) = stop_gateway_locked_checked("configuration_rebuild").await;
-                result?;
-                endpoint
-            }
-        }
-    } else {
-        let (endpoint, result) = stop_gateway_locked_checked("configuration_rebuild").await;
-        result?;
-        endpoint
-    };
-    if let Some(endpoint) = stopped_endpoint {
-        wait_for_gateway_port_release(&endpoint.bind_host, endpoint.port).await?;
-    }
-
-    if probe_sidecar_ready_once(&collection, Duration::from_millis(250))
-        .await
-        .is_ok()
-    {
-        let cleanup_result = cleanup_managed_sidecar_port_processes(
-            collection.port,
-            launch_config.config_path.clone(),
-        )
-        .await?;
-        match cleanup_result {
-            Ok(count) if count > 0 => {
-                log_gateway_mode_info(
-                    CodexLocalAccessGatewayMode::Sidecar,
-                    format!(
-                        "已停止旧 API 服务 sidecar 以加载新配置: port={}, killed={}",
-                        collection.port, count
-                    ),
-                );
-            }
-            Ok(_) => {}
-            Err(error) => {
-                let message = format!(
-                    "listen tcp {}:{}: bind: address already in use; 为避免中断其他运行中的服务，未清理端口进程: {}",
-                    bind_host, collection.port, error
-                );
-                let mut runtime = gateway_runtime().lock().await;
-                runtime.running = false;
-                runtime.actual_port = None;
-                runtime.actual_bind_host = None;
-                runtime.sidecar_config_fingerprint = None;
-                runtime.last_error = Some(message.clone());
-                return Err(message);
-            }
-        }
-        wait_for_gateway_port_release(bind_host, collection.port).await?;
-    }
-
-    let binary = match sidecar_binary_path() {
-        Ok(path) => path,
-        Err(message) => {
-            let mut runtime = gateway_runtime().lock().await;
-            runtime.running = false;
-            runtime.actual_port = None;
-            runtime.actual_bind_host = None;
-            runtime.sidecar_config_fingerprint = None;
-            runtime.last_error = Some(message.clone());
-            return Err(message);
-        }
-    };
-
-    let mut command = TokioCommand::new(&binary);
-    sanitize_sidecar_command_env(&mut command);
-    command
-        .arg("--config")
-        .arg(&launch_config.config_path)
-        .arg("--manifest")
-        .arg(&launch_config.manifest_path)
-        .arg("--quota-reserve-state")
-        .arg(&launch_config.quota_reserve_path)
-        .arg("--quota-pool-state")
-        .arg(&launch_config.quota_pool_path)
-        .arg("--parent-pid")
-        .arg(std::process::id().to_string())
-        .arg("--control-stdin")
-        .current_dir(
-            launch_config
-                .config_path
-                .parent()
-                .unwrap_or_else(|| Path::new(".")),
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        command.creation_flags(0x08000000);
-    }
-
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            let message = format!("启动 API 服务 sidecar 失败: {}", error);
-            let mut runtime = gateway_runtime().lock().await;
-            runtime.running = false;
-            runtime.actual_port = None;
-            runtime.actual_bind_host = None;
-            runtime.sidecar_config_fingerprint = None;
-            runtime.last_error = Some(message.clone());
-            return Err(message);
-        }
-    };
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let (ready_sender, mut ready_receiver) = oneshot::channel();
-    let startup_diagnostics = Arc::new(Mutex::new(SidecarStartupDiagnostics::default()));
-    let task_startup_diagnostics = Arc::clone(&startup_diagnostics);
-    let task = tokio::spawn(async move {
-        let stdout_diagnostics = Arc::clone(&task_startup_diagnostics);
-        let stderr_diagnostics = Arc::clone(&task_startup_diagnostics);
-        let stdout_task = stdout.map(|stdout| {
-            tokio::spawn(drain_sidecar_stdout(
-                stdout,
-                ready_sender,
-                stdout_diagnostics,
-            ))
-        });
-        let stderr_task =
-            stderr.map(|stderr| tokio::spawn(drain_sidecar_stderr(stderr, stderr_diagnostics)));
-        if let Some(task) = stdout_task {
-            let _ = task.await;
-        }
-        if let Some(task) = stderr_task {
-            let _ = task.await;
-        }
-    });
-
-    let ready_signal = match wait_for_sidecar_ready(
-        &mut ready_receiver,
-        &mut child,
-        Some(preparation_guard.generation),
-    )
-    .await
-    {
-        Ok(signal) => signal,
-        Err(error) if error == GATEWAY_PREPARATION_CANCELLED => {
-            let _ = child.kill().await;
-            task.abort();
-            let _ = task.await;
-            return Ok(());
-        }
-        Err(error) => {
-            let diagnostics = sidecar_startup_diagnostics_text(&startup_diagnostics);
-            let message = format!("{}; {}", error, diagnostics);
-            logger::log_codex_api_warn(&format!(
-                "[CodexLocalAccess][sidecar] sidecar ready 等待失败，将停止进程: {}",
-                message
-            ));
-            let _ = child.kill().await;
-            task.abort();
-            let _ = task.await;
-            let mut runtime = gateway_runtime().lock().await;
-            runtime.running = false;
-            runtime.actual_port = None;
-            runtime.actual_bind_host = None;
-            runtime.sidecar_config_fingerprint = None;
-            runtime.last_error = Some(message.clone());
-            return Err(message);
-        }
-    };
-    if let Some(ready_port) = ready_signal.port {
-        if ready_port != collection.port {
-            let message = format!(
-                "API 服务 sidecar ready 端口不一致: expected={}, actual={}, host={}",
-                collection.port, ready_port, ready_signal.host
-            );
-            logger::log_codex_api_warn(&format!(
-                "[CodexLocalAccess][sidecar] sidecar ready 校验失败，将停止进程: {}",
-                message
-            ));
-            let _ = child.kill().await;
-            task.abort();
-            let _ = task.await;
-            let mut runtime = gateway_runtime().lock().await;
-            runtime.running = false;
-            runtime.actual_port = None;
-            runtime.actual_bind_host = None;
-            runtime.sidecar_config_fingerprint = None;
-            runtime.last_error = Some(message.clone());
-            return Err(message);
-        }
-    } else {
-        let message = format!(
-            "API 服务 sidecar ready 事件缺少端口: host={}",
-            ready_signal.host
-        );
-        logger::log_codex_api_warn(&format!(
-            "[CodexLocalAccess][sidecar] sidecar ready 校验失败，将停止进程: {}",
-            message
-        ));
-        let _ = child.kill().await;
-        task.abort();
-        let _ = task.await;
-        let mut runtime = gateway_runtime().lock().await;
-        runtime.running = false;
-        runtime.actual_port = None;
-        runtime.actual_bind_host = None;
-        runtime.sidecar_config_fingerprint = None;
-        runtime.last_error = Some(message.clone());
-        return Err(message);
-    }
-
-    let port = collection.port;
-    let bind_host = bind_host.to_string();
-    let Some(sidecar_pid) = child.id() else {
-        let _ = child.kill().await;
-        task.abort();
-        let _ = task.await;
-        return Err("API 服务 sidecar 启动后未返回进程 ID".to_string());
-    };
-    let sidecar_generation = preparation_guard.generation;
-    log_sidecar_proxy_signature(&launch_config.proxy_signature);
-    logger::log_codex_api_info(&format!(
-        "[CodexLocalAccess][sidecar] API 服务 sidecar 已启动: bin={} bind={}:{} base={}",
-        binary.display(),
-        bind_host,
-        port,
-        build_base_url(port)
-    ));
-
-    let mut runtime = gateway_runtime().lock().await;
-    runtime.running = true;
-    runtime.actual_port = Some(collection.port);
-    runtime.actual_bind_host = Some(bind_host);
-    runtime.sidecar_config_fingerprint = Some(launch_config.fingerprint);
-    runtime.applied_collection = Some(collection.clone());
-    runtime.applied_account_signatures = launch_config.account_signatures;
-    runtime.last_error = launch_config
-        .pending_public_accounts
-        .then(|| UNRESOLVED_PUBLIC_API_KEYS.to_string());
-    runtime.shutdown_sender = None;
-    runtime.task = Some(task);
-    runtime.sidecar_generation = Some(sidecar_generation);
-    runtime.sidecar_child = Some(child);
-    drop(runtime);
-
-    let monitor_task = tokio::spawn(monitor_gateway_sidecar_process(
-        sidecar_pid,
-        sidecar_generation,
-    ));
-    let mut runtime = gateway_runtime().lock().await;
-    let still_current = runtime.running
-        && runtime.sidecar_generation == Some(sidecar_generation)
-        && runtime.sidecar_child.as_ref().and_then(Child::id) == Some(sidecar_pid);
-    if still_current {
-        if let Some(previous_monitor) = runtime.sidecar_monitor_task.replace(monitor_task) {
-            previous_monitor.abort();
-        }
-    } else {
-        monitor_task.abort();
-    }
-    finish_public_key_preparation(&mut runtime, launch_config.pending_public_accounts)
+    ensure_native_gateway_locked(&collection).await
 }
 
 async fn cleanup_managed_sidecar_port_processes(
@@ -583,6 +245,7 @@ async fn stop_gateway_locked_checked(
             endpoint,
         )
     };
+    crate::modules::ssh_server::close_api_service_tunnels();
 
     if endpoint.is_some() || child.is_some() || task.is_some() {
         logger::log_codex_api_info(&format!(
@@ -935,6 +598,9 @@ fn build_account_health_snapshot(runtime: &GatewayRuntime) -> Vec<CodexLocalAcce
             }
             let image_generation_status = if collection.image_generation_mode
                 == CodexLocalAccessImageGenerationMode::Disabled
+                || account_id.starts_with(codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX)
+                || collection.image_generation_account_policies.get(account_id)
+                    == Some(&CodexLocalAccessImageGenerationPolicy::Disabled)
             {
                 CodexLocalAccessImageGenerationStatus::Disabled
             } else {
@@ -1027,6 +693,7 @@ fn build_account_pool_health_snapshot(
 
 #[derive(Debug, Clone, Copy, Default)]
 struct RequestStatsMeta<'a> {
+    connection_source: Option<CodexLocalAccessConnectionSource>,
     gateway_mode: Option<CodexLocalAccessGatewayMode>,
     proxy_route: Option<&'a CodexLocalAccessProxyRoute>,
     request_id: Option<&'a str>,
@@ -1035,6 +702,7 @@ struct RequestStatsMeta<'a> {
     error_message: Option<&'a str>,
     service_tier: Option<&'a str>,
     requested_service_tier: Option<&'a str>,
+    authorization_route: Option<&'a str>,
     response_service_tier: Option<&'a str>,
     reasoning_effort: Option<&'a str>,
     /// 客户端请求模型（含路由命名空间）；未提供时按上游模型展示。
@@ -1043,6 +711,7 @@ struct RequestStatsMeta<'a> {
     upstream_model: Option<&'a str>,
     first_response_ms: Option<u64>,
     output_generation_ms: Option<u64>,
+    input_text_characters: Option<u64>,
 }
 
 async fn record_request_stats_with_meta(
@@ -1058,15 +727,26 @@ async fn record_request_stats_with_meta(
     usage: Option<UsageCapture>,
     meta: RequestStatsMeta<'_>,
 ) -> Result<(), String> {
-    let persisted_event = {
+    // The runtime counters, recent event and persisted row use one bounded
+    // classification before any aggregation takes place.
+    let normalized_category = normalized_request_log_error_category(
+        success,
+        error_category.unwrap_or_default().trim(),
+        meta.error_message.unwrap_or_default().trim(),
+    );
+    let error_category = (!normalized_category.is_empty()).then_some(normalized_category.as_ref());
+    let mut budget_snapshot = None;
+    let mut budget_settlement = None;
+    let mut persisted_event = {
         let mut runtime = gateway_runtime().lock().await;
         let now = now_ms();
         let usage_ref = usage.as_ref();
-        let pricing = resolve_effective_model_pricing(
+        let pricing = resolve_effective_model_pricing_at(
             runtime.collection.as_ref(),
             model_id,
             usage_ref,
             meta.service_tier,
+            now,
         );
         let model_pricing_version = runtime
             .collection
@@ -1138,6 +818,23 @@ async fn record_request_stats_with_meta(
                 })
             });
         runtime.collection_dirty |= token_usage_changed;
+        if let Some(key) = runtime.collection.as_mut().and_then(|collection| {
+            collection.api_keys.iter_mut().find(|key| Some(key.id.as_str()) == api_key_id)
+        }) {
+            if account_id.is_some() {
+                let before = key.budget_usage.lifetime_microusd;
+                record_key_budget_usage(key, now, estimated_cost_usd,
+                    usage_ref.is_some() && pricing.is_some(),
+                    success && matches!(request_kind, CodexLocalAccessRequestKind::ImageGeneration | CodexLocalAccessRequestKind::ImageEdit));
+                budget_snapshot = Some((key.id.clone(), key.budget_usage.clone()));
+                budget_settlement = Some(crate::models::codex_local_access::CodexRequestBudgetSettlement {
+                    amount_microusd: key.budget_usage.lifetime_microusd.saturating_sub(before),
+                    metered: usage_ref.is_some() && pricing.is_some(),
+                    settled_at: now,
+                });
+                runtime.collection_dirty = true;
+            }
+        }
         let mut event = append_usage_event_with_meta(
             &mut runtime.stats.events,
             now,
@@ -1165,13 +862,20 @@ async fn record_request_stats_with_meta(
             estimated_cost_usd,
             meta.proxy_route,
         );
+        event.authorization_route = meta.authorization_route.map(str::to_owned);
+        event.connection_source = meta.connection_source;
+        event.budget_settlement = budget_settlement;
         event.requested_service_tier = recorded_service_tier_value(meta.requested_service_tier);
         event.response_service_tier = recorded_service_tier_value(meta.response_service_tier);
         event.output_generation_ms = meta.output_generation_ms;
+        event.input_text_characters = meta.input_text_characters;
         event.first_response_ms = meta.first_response_ms.or(event.first_response_ms);
         if let Some(recent) = runtime.stats.events.last_mut() {
+            recent.connection_source = event.connection_source;
             recent.first_response_ms = event.first_response_ms;
             recent.output_generation_ms = event.output_generation_ms;
+            recent.input_text_characters = event.input_text_characters;
+            recent.authorization_route = event.authorization_route.clone();
             recent.requested_service_tier = event.requested_service_tier.clone();
             recent.response_service_tier = event.response_service_tier.clone();
         }
@@ -1183,9 +887,13 @@ async fn record_request_stats_with_meta(
         event
     };
 
-    queue_local_access_usage_event(persisted_event);
+    let budget_result = if let Some((id, usage)) = budget_snapshot { persist_key_budget(id, usage).await } else { Ok(()) };
+    if budget_result.is_err() { persisted_event.budget_settlement=None; }
+    let log_result=queue_local_access_usage_event(persisted_event).await;
 
     schedule_stats_flush_if_needed().await;
+    budget_result?;
+    log_result?;
     if success {
         if let Some(account_id) = account_id {
             if bound_oauth_quota_refresh_target().await.as_deref() == Some(account_id) {
@@ -1275,6 +983,8 @@ fn build_state_snapshot_inner(
 
     let (recovering, recovery_attempt) = gateway_key_recovery_snapshot();
     CodexLocalAccessState {
+        project_state_deferred: false,
+        service_members: collection.as_ref().map(service_member_snapshot).unwrap_or_default(),
         collection,
         recovering: service_enabled && recovering,
         recovery_attempt,
@@ -1353,6 +1063,33 @@ pub async fn get_local_access_state() -> Result<CodexLocalAccessState, String> {
     snapshot_state().await
 }
 
+/// Read plan activation without starting a listener or refreshing any account.
+pub(crate) async fn chatgpt_plan_pool_snapshot() -> Result<(CodexLocalAccessGatewayMode, Vec<String>), String> {
+    ensure_runtime_loaded_without_start().await?;
+    let runtime = gateway_runtime().lock().await;
+    Ok(runtime.collection.as_ref().map(|c| (c.gateway_mode, c.account_ids.clone()))
+        .unwrap_or((CodexLocalAccessGatewayMode::Native, Vec::new())))
+}
+
+#[cfg(test)]
+pub(crate) async fn with_chatgpt_plan_test_runtime<F, Fut, T>(operation: F) -> T
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    // Tests run serially; preserve any state established by preceding fixtures.
+    let previous = {
+        let mut runtime = gateway_runtime().lock().await;
+        assert!(!runtime.running && runtime.native_handle.is_none() && runtime.sidecar_child.is_none());
+        std::mem::take(&mut *runtime)
+    };
+    let result = operation().await;
+    let mut runtime = gateway_runtime().lock().await;
+    assert!(!runtime.running && runtime.native_handle.is_none() && runtime.sidecar_child.is_none());
+    *runtime = previous;
+    result
+}
+
 /// Read the saved owner without starting a gateway or classifying authentication state.
 pub(crate) async fn client_proxy_bound_oauth_account_id() -> Result<Option<String>, String> {
     ensure_runtime_loaded_without_start().await?;
@@ -1381,6 +1118,101 @@ pub(crate) async fn bound_oauth_account_id_for_instance_start() -> Result<Option
     Ok(Some(account.id))
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SshApiService {
+    pub(crate) port: u16,
+    api_key: String,
+    supports_websockets: bool,
+    catalog_modified: Option<std::time::SystemTime>,
+}
+
+impl SshApiService {
+    pub(crate) fn remote_account(&self, remote_port: u16) -> CodexAccount {
+        let mut account = build_runtime_account(
+            build_base_url_with_host(remote_port, CodexLocalAccessClientBaseUrlHost::Ipv4Loopback),
+            self.api_key.clone(),
+            None,
+            self.supports_websockets,
+        );
+        account.email = CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_NAME.into();
+        account
+    }
+}
+
+pub(crate) async fn running_api_service_for_ssh() -> Option<SshApiService> {
+    let runtime = gateway_runtime().lock().await;
+    let collection = runtime.collection.as_ref()?;
+    let handle = runtime.native_handle.as_ref()?;
+    if !local_access_gateway_should_run(collection)
+        || !runtime.running
+        || handle.is_finished()
+        || handle.addr.port() != collection.port
+    {
+        return None;
+    }
+    let mut service = SshApiService {
+        port: collection.port,
+        api_key: collection.api_key.clone(),
+        supports_websockets: profile_api_key_supports_websockets(collection, &collection.api_key),
+        catalog_modified: None,
+    };
+    drop(runtime);
+    service.catalog_modified = std::fs::metadata(api_service_ssh_catalog_path())
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    Some(service)
+}
+
+fn api_service_ssh_catalog_path() -> PathBuf {
+    codex_account::get_codex_home().join(CODEX_MANAGED_MODEL_CATALOG_FILE)
+}
+
+pub(crate) fn api_service_model_catalog_for_ssh() -> Result<Option<String>, String> {
+    read_optional_profile_file(&api_service_ssh_catalog_path())
+}
+
+#[cfg(test)]
+#[test]
+fn ssh_api_service_bundle_uses_remote_port_and_keeps_unrelated_settings() {
+    let service = SshApiService {
+        port: 9000,
+        api_key: "sk-fixture-service".into(),
+        supports_websockets: true,
+        catalog_modified: None,
+    };
+    let account = service.remote_account(45000);
+    let catalog = r#"{"models":[]}"#;
+    let bundle = codex_account::build_projection_bundle_for_remote(
+        &account,
+        Some(r#"
+cli_auth_credentials_store = "ephemeral"
+
+[features]
+web_search = true
+
+[model_providers.codex_local_access]
+env_key = "STALE_KEY"
+"#),
+        Some(catalog),
+    ).expect("build a projection portable across hosts");
+    let file = |name| bundle.files.iter().find(|file| file.relative_path == name).unwrap();
+    let config = crate::modules::codex_config_format::read_codex_config_doc_from_str(
+        &file("config.toml").content,
+    ).unwrap();
+    assert_eq!(config["model_provider"].as_str(), Some(CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_ID));
+    let provider = &config["model_providers"][CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_ID];
+    assert_eq!(provider["base_url"].as_str(), Some("http://127.0.0.1:45000/v1"));
+    assert_eq!(provider["wire_api"].as_str(), Some("responses"));
+    assert!(provider.get("env_key").is_none());
+    assert_eq!(config["cli_auth_credentials_store"].as_str(), Some("file"));
+    assert_eq!(config["features"]["web_search"].as_bool(), Some(true));
+    assert_eq!(config["model_catalog_json"].as_str(), Some(CODEX_MANAGED_MODEL_CATALOG_FILE));
+    assert_eq!(file(CODEX_MANAGED_MODEL_CATALOG_FILE).content, catalog);
+    let auth: Value = serde_json::from_str(&file("auth.json").content).unwrap();
+    assert_eq!(auth["OPENAI_API_KEY"], "sk-fixture-service");
+    assert!(bundle.files.iter().all(|file| file.mode == 0o600));
+}
+
 pub async fn activate_local_access_for_dir(
     profile_dir: &Path,
 ) -> Result<CodexLocalAccessState, String> {
@@ -1393,6 +1225,7 @@ pub async fn activate_local_access_for_dir(
             .map(|collection| collection.api_key.clone())
             .ok_or_else(|| "API 服务集合尚未创建".to_string())?
     };
+    cleanup_provider_gateway_profile_model_overrides(profile_dir)?;
     save_profile_takeover_backup(profile_dir, &api_key)?;
     let state = set_local_access_enabled(true).await?;
     let collection = state
@@ -1423,6 +1256,7 @@ pub async fn prepare_local_access_for_bound_profile_dir(
     ensure_gateway_matches_runtime().await?;
     // This path is an explicit launch of an API Service-bound instance, not
     // background reconciliation. It may reacquire the selected profile.
+    cleanup_provider_gateway_profile_model_overrides(profile_dir)?;
     save_profile_takeover_backup(profile_dir, &collection.api_key)?;
     write_local_access_profile_takeover(profile_dir, &collection, None, true).await?;
     Ok(true)
@@ -1434,6 +1268,8 @@ fn new_empty_local_access_collection() -> Result<CodexLocalAccessCollection, Str
         port: allocate_initial_local_port(CODEX_LOCAL_ACCESS_LOCALHOST_BIND_HOST)?,
         api_key: generate_local_api_key(),
         api_keys: Vec::new(),
+        account_pools: Vec::new(),
+        account_pool_revision: 0,
         access_scope: CodexLocalAccessScope::Localhost,
         client_base_url_host: CodexLocalAccessClientBaseUrlHost::default(),
         image_generation_mode: CodexLocalAccessImageGenerationMode::default(),
@@ -1444,25 +1280,36 @@ fn new_empty_local_access_collection() -> Result<CodexLocalAccessCollection, Str
         image_generation_model_catalog_revision: 0,
         image_generation_main_model: None,
         image_generation_account_policies: HashMap::new(),
+        chatgpt_plan_codex_image_policies: HashMap::new(),
+        chatgpt_plan_service_revision: 0,
+        paused_account_ids: Vec::new(),
+        official_account_source_ids: HashMap::new(),
+            official_account_bindings: HashMap::new(),
+        service_account_identity_fingerprints: HashMap::new(),
         image_generation_account_ids: Vec::new(),
         image_generation_account_models: HashMap::new(),
         gateway_mode: CodexLocalAccessGatewayMode::default(),
+        capability_fallback: Default::default(),
+        multi_agent: Default::default(),
         native_gateway_default_migrated: true,
         upstream_proxy_url: None,
         routing_strategy: CodexLocalAccessRoutingStrategy::default(),
         custom_routing_rules: Vec::new(),
         account_model_rules: Vec::new(),
+        account_quota_floors: HashMap::new(),
         model_aliases: Vec::new(),
         suppress_oauth_model_alias: false,
         model_pricing_version: DEFAULT_MODEL_PRICING_VERSION,
         model_pricings: Vec::new(),
         excluded_models: Vec::new(),
         session_affinity: true,
+        session_identity_mapping_enabled: true,
         session_affinity_ttl_ms: DEFAULT_SESSION_AFFINITY_TTL_MS,
         session_affinity_default_enabled_migrated: true,
         responses_websockets_enabled: false,
         max_retry_credentials: 0,
         max_retry_interval_ms: DEFAULT_MAX_RETRY_INTERVAL_MS,
+        continuous_overload_retry: false,
         timeouts: CodexLocalAccessTimeouts::default(),
         active_timeout_preset_id: BUILTIN_TIMEOUT_PRESET_LONG_WAIT_ID.to_string(),
         timeout_presets: Vec::new(),

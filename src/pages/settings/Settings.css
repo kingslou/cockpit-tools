@@ -130,6 +130,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding: 18px 24px;
   border-bottom: 1px solid var(--border-light);
   background: var(--bg-secondary);
@@ -160,9 +161,9 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  flex: 1;
-  padding-right: 16px;
-  min-width: 240px;
+  flex: 1 1 200px;
+  padding-right: 12px;
+  min-width: 0;
 }
 
 .row-title {
@@ -174,6 +175,19 @@
 .row-desc {
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+.settings-data-directory {
+  flex-wrap: wrap;
+}
+
+.settings-data-directory .row-desc {
+  overflow-wrap: anywhere;
+}
+
+.settings-data-directory .row-control {
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .row-control {
@@ -336,6 +350,79 @@
   min-width: 0;
 }
 
+.settings-menu-bar-quota-previews {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.settings-menu-bar-quota-preview {
+  position: relative;
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--bg-secondary);
+  cursor: pointer;
+}
+
+.settings-menu-bar-quota-preview.is-selected {
+  border-color: var(--primary);
+}
+
+.settings-menu-bar-quota-preview:focus-within {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.settings-menu-bar-quota-preview input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.settings-menu-bar-quota-preview-icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  background: currentColor;
+  mask: url('../../../src-tauri/icons/tray/status-template.png') center / contain no-repeat;
+  -webkit-mask: url('../../../src-tauri/icons/tray/status-template.png') center / contain no-repeat;
+}
+
+.settings-menu-bar-quota-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 24px;
+  color: var(--text-primary);
+}
+
+.settings-menu-bar-quota-preview-values {
+  font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 13px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.settings-menu-bar-quota-preview-values.stacked {
+  display: flex;
+  flex-direction: column;
+  font-size: 10px;
+  line-height: 11px;
+}
+
+.settings-menu-bar-quota-preview-values.stacked .settings-menu-bar-quota-preview-window {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+}
+
 /* Controls */
 .settings-select {
   padding: 6px 12px;
@@ -356,9 +443,60 @@
   transition: all 0.2s;
 }
 
-.settings-select:hover {
+.settings-select:hover:not(:disabled) {
   border-color: var(--border-light);
   background-color: var(--bg-secondary);
+}
+
+.settings-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.settings-dropdown {
+  width: auto;
+  min-width: 120px;
+}
+
+.settings-dropdown--compact {
+  min-width: 108px;
+}
+
+.settings-dropdown--compact .single-select-dropdown-trigger {
+  min-width: 108px;
+  font-size: 12px;
+}
+
+.settings-dropdown.settings-menu-bar-quota-modal-select {
+  width: 100%;
+}
+
+.settings-dropdown .single-select-dropdown-trigger {
+  min-width: 120px;
+  min-height: 34px;
+  padding: 6px 10px 6px 12px;
+  border-radius: 8px;
+  background: var(--bg-tertiary);
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: none;
+}
+
+.settings-dropdown .single-select-dropdown-value {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+@media (max-width: 720px) {
+  .settings-row {
+    flex-wrap: wrap;
+    padding: 14px 16px;
+  }
+
+  .settings-row .row-control {
+    margin-left: auto;
+    max-width: 100%;
+  }
 }
 
 .settings-select--input-mode {
@@ -420,6 +558,11 @@
 
 input:checked + .slider {
   background-color: var(--primary);
+}
+
+.switch input:focus-visible + .slider {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 
 input:checked + .slider:before {

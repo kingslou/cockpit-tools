@@ -23,7 +23,6 @@ pub struct ResponsesStreamAdapter {
     refusal: Option<usize>,
     reasoning: Option<usize>,
     tools: BTreeMap<usize, Tool>,
-    bytes: usize,
     context: ToolContext,
 }
 impl ResponsesStreamAdapter {
@@ -42,7 +41,6 @@ impl ResponsesStreamAdapter {
             refusal: None,
             reasoning: None,
             tools: BTreeMap::new(),
-            bytes: 0,
             context,
         }
     }
@@ -50,13 +48,6 @@ impl ResponsesStreamAdapter {
         value["sequence_number"] = json!(self.sequence);
         self.sequence += 1;
         value
-    }
-    fn account(&mut self, size: usize) -> Result<(), ServiceError> {
-        self.bytes = self.bytes.saturating_add(size);
-        if self.bytes > 32 * 1024 * 1024 || self.output.len() > 4096 {
-            return Err(upstream_error("Chat stream exceeds bounded adapter state"));
-        }
-        Ok(())
     }
     fn add_text(
         &mut self,
@@ -67,7 +58,6 @@ impl ResponsesStreamAdapter {
         if text.is_empty() {
             return Ok(());
         }
-        self.account(text.len())?;
         let existing = match kind {
             "refusal" => self.refusal,
             "reasoning" => self.reasoning,
@@ -120,8 +110,7 @@ impl ResponsesStreamAdapter {
             "reasoning" => ("summary", "text", "response.reasoning_summary_text.delta"),
             _ => ("content", "text", "response.output_text.delta"),
         };
-        let current = self.output[index][list][0][key].as_str().unwrap_or("");
-        self.output[index][list][0][key] = json!(format!("{current}{text}"));
+        if let Value::String(current) = &mut self.output[index][list][0][key] { current.push_str(text); }
         let mut event = json!({"type":event_type,"output_index":index,"item_id":self.output[index]["id"],"delta":text});
         event[if kind == "reasoning" {
             "summary_index"
@@ -133,9 +122,6 @@ impl ResponsesStreamAdapter {
     }
     fn add_tool(&mut self, call: &Value, events: &mut Vec<Value>) -> Result<(), ServiceError> {
         let index = call["index"].as_u64().unwrap_or(0) as usize;
-        if index > 4096 {
-            return Err(upstream_error("Tool index exceeds bounded adapter state"));
-        }
         if !self.tools.contains_key(&index) {
             let output = self.output.len();
             self.output.push(Value::Null);
@@ -153,7 +139,6 @@ impl ResponsesStreamAdapter {
         let args = call[key][if custom { "input" } else { "arguments" }]
             .as_str()
             .unwrap_or("");
-        self.account(name.len() + args.len())?;
         let tool = self.tools.get_mut(&index).unwrap();
         tool.custom |= custom;
         if let Some(id) = call["id"].as_str().filter(|s| !s.is_empty()) {
@@ -168,21 +153,17 @@ impl ResponsesStreamAdapter {
         tool.wire_args.push_str(args);
         tool.wrapped = !custom && self.context.custom(&tool.name);
         tool.custom |= tool.wrapped;
-        let decoded = if self.context.pending_name(&tool.name) {
-            // Arguments may precede the identifying name. Keep their wire bytes
-            // buffered until the request declaration decides function vs custom.
-            tool.args.clone()
-        } else if tool.wrapped {
-            super::tools::unwrap_input(&tool.wire_args, true)
-        } else {
-            tool.wire_args.clone()
-        };
-        if !decoded.starts_with(&tool.args) {
-            return Err(upstream_error(
-                "Custom tool input disagrees with its streamed prefix",
-            ));
+        if !self.context.pending_name(&tool.name) {
+            if tool.wrapped {
+                let decoded = super::tools::unwrap_input(&tool.wire_args, true);
+                if !decoded.starts_with(&tool.args) { return Err(upstream_error("Custom tool input disagrees with its streamed prefix")); }
+                tool.args = decoded;
+            } else {
+                // Ordinary arguments append in place; never recopy the complete
+                // growing call for every small upstream token delta.
+                tool.args.push_str(&tool.wire_args[previous_args..]);
+            }
         }
-        tool.args = decoded;
         let args = &tool.args[previous_args..];
         let mut raw = Vec::new();
         if !tool.added

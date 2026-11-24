@@ -1,4 +1,5 @@
 //! A downstream Responses socket can use either upstream WebSocket or HTTP/SSE.
+use crate::modules::codex_native_api::deadline::{self, Deadline};
 use super::super::{
     contract::{Caller, ExecutionPolicy, ServiceError},
     events::SseDecoder,
@@ -7,19 +8,20 @@ use super::super::{
     mapping::{self, Prepared},
     server::AppState,
 };
-use super::{history::History, open_response, OpeningRetries};
+use super::{history::History, open_response, ConnectionIdentity, OpeningRetries};
 use futures_util::{stream, stream::BoxStream, StreamExt};
 use serde_json::{json, Value};
 use std::{collections::VecDeque, sync::Arc};
 use tokio_tungstenite::tungstenite::protocol::Message as UpstreamMessage;
 
-pub(super) type NativeSocket = tokio_tungstenite::WebSocketStream<reqwest::Upgraded>;
+pub(super) type NativeSocket = super::super::websocket_io::UpstreamSocket;
 pub(super) struct Transport {
     pub sink: Option<futures_util::stream::SplitSink<NativeSocket, UpstreamMessage>>,
     pub stream: BoxStream<'static, Result<UpstreamMessage, ServiceError>>,
     pub http: bool,
     pub local: bool,
-    pub identity: Option<super::super::diagnostics::HeaderIdentity>,
+    pub(super) identity: Option<ConnectionIdentity>,
+    pub(super) opening_retries: OpeningRetries,
 }
 
 pub(super) async fn passthrough(
@@ -27,6 +29,11 @@ pub(super) async fn passthrough(
     caller: &Caller,
     prepared: &Prepared,
 ) -> Result<bool, ServiceError> {
+    // Public plan credentials use stateless HTTP/SSE even when the caller uses
+    // a socket. Keep the connection's authenticated history in this gateway.
+    if prepared.route.chatgpt_plan {
+        return Ok(false);
+    }
     if super::super::grok_errors::applies(&prepared.route)
         && (super::super::grok_wire::compaction::triggered(&prepared.body)
             || prepared
@@ -41,7 +48,7 @@ pub(super) async fn passthrough(
     let mut stop = state.stop.clone();
     tokio::select! {
         _=stop.wait()=>Err(stopping_error()),
-        result=tokio::time::timeout_at((tokio::time::Instant::now()+state.options.request_timeout).min(prepared.execution.prepare_deadline()),state.host.responses_websocket_passthrough(caller,&prepared.route))=>result.map_err(|_| {
+        result=deadline::timeout_at((tokio::time::Instant::now()+state.options.request_timeout).min(prepared.execution.prepare_deadline()),state.host.responses_websocket_passthrough(caller,&prepared.route))=>result.map_err(|_| {
             if tokio::time::Instant::now()>=prepared.execution.total_deadline { super::super::retry::total_timeout() }
             else {ServiceError::new(504,"request_policy_timeout","WebSocket transport policy timed out")}
         })?,
@@ -54,7 +61,7 @@ pub(super) async fn open(
     prepared: &mut Prepared,
     tracker: &mut RequestTracker,
     policy: &ExecutionPolicy,
-    deadline: tokio::time::Instant,
+    deadline: Deadline,
     history: &mut History,
 ) -> Result<Transport, ServiceError> {
     open_with_retries(
@@ -77,20 +84,21 @@ pub(super) async fn open_with_retries(
     prepared: &mut Prepared,
     tracker: &mut RequestTracker,
     policy: &ExecutionPolicy,
-    deadline: tokio::time::Instant,
+    deadline: Deadline,
     history: &mut History,
     retries: OpeningRetries,
 ) -> Result<Transport, ServiceError> {
     history.begin(prepared);
     if passthrough(state, caller, prepared).await? {
         match open_response(state, prepared, tracker, policy, deadline, retries).await {
-            Ok((socket, initial, identity)) => {
+            Ok((socket, initial, identity, opening_retries)) => {
                 history.begin(prepared);
                 let (sink, source) = socket.split();
                 let source = stream::iter(initial.into_iter().map(Ok))
                     .chain(source)
                     .map(|item| {
                         item.map_err(|error| {
+                            if matches!(error, tokio_tungstenite::tungstenite::Error::Capacity(_)) { return super::message_too_big_error("Decompressed upstream message exceeds its size limit"); }
                             super::super::diagnostics::transport_failure(
                                 502,
                                 "upstream_stream_error",
@@ -106,14 +114,38 @@ pub(super) async fn open_with_retries(
                     http: false,
                     local: false,
                     identity: Some(identity),
+                    opening_retries,
                 });
             }
-            Err(error) if error.status == 426 && error.code == "websocket_upstream_rejected" => {
+            Err(error) if error.code == "websocket_context_seed_unavailable" => {
+                // No generating request has been sent. The original input is
+                // still intact, so the existing HTTP bridge is a safe fallback.
+                tracker.attempt_error(&error);
+            }
+            Err(error) if !prepared.continuation_recovered
+                && ((error.status == 426 && error.code == "websocket_upstream_rejected")
+                    || (error.code == "websocket_pool_unavailable"
+                        && prepared.source_body.get("previous_response_id").is_none_or(Value::is_null))) => {
                 tracker.attempt_error(&error);
             }
             Err(error) => return Err(error),
         }
     }
+    open_http(state, caller, prepared, tracker, policy, deadline, history).await
+}
+
+/// Used after a positively non-generating preload fails on a reused socket.
+/// Preserve the same complete source and ordinary owner-checked HTTP replay.
+pub(super) async fn open_http(
+    state: &Arc<AppState>,
+    _caller: &Caller,
+    prepared: &mut Prepared,
+    tracker: &mut RequestTracker,
+    policy: &ExecutionPolicy,
+    deadline: Deadline,
+    history: &mut History,
+) -> Result<Transport, ServiceError> {
+    history.begin(prepared);
     if prepared.source_body.get("generate") == Some(&Value::Bool(false)) {
         let events = history.prewarm(&prepared.source_body);
         let source = stream::iter(
@@ -128,6 +160,7 @@ pub(super) async fn open_with_retries(
             http: true,
             local: true,
             identity: None,
+            opening_retries: OpeningRetries::default(),
         });
     }
     let body = history.replay(prepared)?;
@@ -149,6 +182,7 @@ pub(super) async fn open_with_retries(
         open_response_stream(state, prepared, false, true, tracker, policy, deadline).await?;
     if !response.status.is_success() {
         let status = response.status.as_u16();
+        tracker.quota_headers(&response.headers);
         let retry_after = super::super::events::retry_after_headers(&response.headers);
         let bytes = collect_bytes(state, response.bytes, policy, deadline).await?;
         let body: Value = serde_json::from_slice(&bytes)
@@ -191,6 +225,7 @@ pub(super) async fn open_with_retries(
         http: true,
         local: false,
         identity: None,
+        opening_retries: OpeningRetries::default(),
     })
 }
 
@@ -247,7 +282,7 @@ async fn collect_json(
     state: &AppState,
     source: super::super::upstream::ByteStream,
     policy: &ExecutionPolicy,
-    deadline: tokio::time::Instant,
+    deadline: Deadline,
 ) -> Result<Value, ServiceError> {
     let data = collect_bytes(state, source, policy, deadline).await?;
     serde_json::from_slice(&data).map_err(|_| {
@@ -263,14 +298,14 @@ async fn collect_bytes(
     state: &AppState,
     mut source: super::super::upstream::ByteStream,
     policy: &ExecutionPolicy,
-    deadline: tokio::time::Instant,
+    deadline: Deadline,
 ) -> Result<Vec<u8>, ServiceError> {
     let mut data = Vec::new();
     loop {
         let mut stop = state.stop.clone();
         let next = tokio::select! {
             _=stop.wait()=>return Err(stopping_error()),
-            _=tokio::time::sleep_until(deadline)=>return Err(super::super::retry::total_timeout()),
+            _=deadline::sleep_until(deadline)=>return Err(super::super::retry::total_timeout()),
             result=tokio::time::timeout(policy.idle_timeout,source.next())=>result.map_err(|_|ServiceError::new(504,"upstream_idle_timeout","Upstream response stopped responding"))?,
         };
         match next {

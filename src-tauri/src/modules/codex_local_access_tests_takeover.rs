@@ -1,5 +1,62 @@
 // Codex Local Access 测试：Takeover reconciliation, gateway configuration and remaining integration cases。
 // 测试与生产实现共享 super 作用域，验证真实网关、持久化和请求协议行为。
+    #[tokio::test]
+    async fn service_pool_maintenance_preserves_external_router_and_live_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let auth = br#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture-access","refresh_token":"fixture-refresh","id_token":"fixture-id","account_id":"fixture-account"}}"#;
+        let config = b"model_provider = 'cc-switch'\n\n[model_providers.cc-switch]\nbase_url = 'http://127.0.0.1:15721/v1'\nexperimental_bearer_token = 'PROXY_MANAGED'\n";
+        let mut collection = test_local_access_collection(vec!["added-account".into()]);
+        collection.enabled = true;
+        collection.bound_oauth_account_id = Some("live-account".into());
+
+        // Check both an external profile with and without an older Cockpit takeover marker.
+        for stale_takeover in [false, true] {
+            if stale_takeover {
+                let owned = format!(
+                    "model_provider = 'codex_local_access'\n[model_providers.codex_local_access]\nbase_url = '{}'\nexperimental_bearer_token = '{}'\n",
+                    build_collection_base_url(&collection), collection.api_key,
+                );
+                fs::write(super::profile_config_path(profile), owned).unwrap();
+                super::remember_takeover_ownership(profile).unwrap();
+            }
+            fs::write(super::profile_auth_path(profile), auth).unwrap();
+            fs::write(super::profile_config_path(profile), config).unwrap();
+            assert!(!super::profile_still_owned_for_collection(profile, &collection).unwrap());
+            super::maintain_local_access_profile(profile, &collection).unwrap();
+            super::refresh_owned_takeovers_after_explicit_oauth_binding(
+                vec![profile.to_path_buf()], &collection, &collection,
+            ).await.unwrap();
+            assert_eq!(fs::read(super::profile_config_path(profile)).unwrap(), config);
+            assert_eq!(fs::read(super::profile_auth_path(profile)).unwrap(), auth);
+        }
+    }
+
+    #[test]
+    fn managed_voice_gateway_config_respects_voice_overrides() {
+        let config = r#"
+model_provider = "codex_local_access"
+experimental_realtime_ws_base_url = "http://127.0.0.1:8317/v1"
+[model_providers.codex_local_access]
+base_url = "http://127.0.0.1:8317/v1"
+experimental_bearer_token = "agt_codex_test"
+"#;
+        let cases = [
+            ("managed gateway", config.to_string(), true),
+            ("localhost gateway", config.replace("127.0.0.1", "localhost"), true),
+            ("account login", "model_provider = \"openai\"".to_string(), false),
+            ("custom creation URL", format!("experimental_realtime_webrtc_call_base_url = \"https://voice.example.test\"\n{config}"), false),
+            ("custom WS URL", config.replacen("http://127.0.0.1:8317/v1", "https://voice.example.test/v1", 1), false),
+            ("missing WS URL", config.replace("experimental_realtime_ws_base_url = \"http://127.0.0.1:8317/v1\"", ""), false),
+            ("nonlocal gateway", config.replace("127.0.0.1", "voice.example.test"), false),
+            ("unmanaged key", config.replace("agt_codex_test", "external-test-key"), false),
+            ("invalid config", "not valid TOML".to_string(), false),
+        ];
+        for (name, config_text, expected) in cases {
+            assert_eq!(super::has_managed_voice_gateway_config(&config_text), expected, "{name}");
+        }
+    }
+
     fn realtime_mixed_test_collection() -> CodexLocalAccessCollection {
         let mut collection = test_local_access_collection(Vec::new());
         collection.api_key = "mixed-realtime-test-key".to_string();
@@ -47,6 +104,11 @@
         let doc = config.parse::<Document>().expect("parse config");
         assert_eq!(doc["model_providers"]["codex_local_access"]["requires_openai_auth"].as_bool(), Some(true));
         assert_eq!(doc["model_providers"]["codex_local_access"]["experimental_bearer_token"].as_str(), Some(collection.api_key.as_str()));
+        assert_eq!(
+            doc["model_providers"]["codex_local_access"]["http_headers"]
+                [crate::modules::codex_speed::CLIENT_SERVICE_TIER_HEADER].as_str(),
+            Some(crate::modules::codex_speed::CLIENT_SERVICE_TIER_VALUE),
+        );
         assert_eq!(doc["experimental_realtime_ws_base_url"].as_str(), Some(build_collection_base_url(&collection).as_str()));
         fs::remove_dir_all(profile_dir).expect("cleanup fixture");
     }
@@ -76,6 +138,7 @@
         assert_eq!(restored["model_auto_compact_token_limit"].as_integer(), Some(900_000));
         let cleaned = remove_codex_local_access_config(&config).expect("cleanup without backup");
         assert!(!cleaned.contains("experimental_realtime_ws_base_url"));
+        assert!(!cleaned.contains(crate::modules::codex_speed::CLIENT_SERVICE_TIER_HEADER));
         fs::remove_dir_all(profile_dir).expect("cleanup fixture");
     }
 
@@ -130,6 +193,7 @@
         let mut account_key = build_local_access_api_key(Some("DeepSeek pool"));
         account_key.id = "provider_gateway_deepseek".to_string();
         account_key.provider_gateway = Some(CodexLocalAccessProviderGateway {
+        auth_scheme: None,
             base_url: "https://api.deepseek.com/v1".to_string(),
             api_key: "sk-deepseek".to_string(),
             upstream_model: "deepseek-v4-pro".to_string(),
@@ -424,6 +488,7 @@
                 display_name: "GPT-5.6 Sol".into(),
                 reasoning_efforts: None,
                 default_reasoning_effort: None,
+                ultra_reasoning_effort: Some("max".into()),
                 context_window: Some(516_000),
                 auto_compact_token_limit: Some(460_000),
             },
@@ -432,6 +497,7 @@
                 display_name: "Custom".into(),
                 reasoning_efforts: None,
                 default_reasoning_effort: None,
+                ultra_reasoning_effort: None,
                 context_window: Some(123_456),
                 auto_compact_token_limit: Some(111_111),
             },
@@ -455,6 +521,7 @@
                 assert_eq!(model["context_window"].as_i64(), definition.context_window);
                 assert_eq!(model["max_context_window"].as_i64(), definition.context_window);
                 assert_eq!(model["auto_compact_token_limit"].as_i64(), definition.auto_compact_token_limit);
+                assert_eq!(model["multi_agent_reasoning_effort"].as_str(), definition.ultra_reasoning_effort.as_deref());
                 assert_eq!(model["comp_hash"], "3000");
             }
         }
@@ -471,6 +538,7 @@
         ).unwrap();
         let models = catalog["models"].as_array().unwrap();
         assert_eq!(models.iter().find(|model| model["slug"] == "gpt-5.6-sol").unwrap()["context_window"], 516_000);
+        assert_eq!(models.iter().find(|model| model["slug"] == "gpt-5.6-sol").unwrap()["multi_agent_reasoning_effort"], "max");
         let defaults = super::codex_protocol::build_codex_client_models_response(&["gpt-6-astra".into()]);
         assert_eq!(models.iter().find(|model| model["slug"] == "gpt-6-astra").unwrap()["context_window"], defaults["models"][0]["context_window"]);
         // Disabling model management must stop applying persisted overrides.
@@ -485,6 +553,7 @@
         ).unwrap();
         let defaults = super::codex_protocol::build_codex_client_models_response(&["gpt-5.6-sol".into()]);
         assert_eq!(catalog["models"][0]["context_window"], defaults["models"][0]["context_window"]);
+        assert_eq!(catalog["models"][0]["multi_agent_reasoning_effort"], defaults["models"][0]["multi_agent_reasoning_effort"]);
         fs::remove_dir_all(profile).unwrap();
     }
 
@@ -577,10 +646,12 @@
         let mut collection = test_local_access_collection(Vec::new());
         let key = "deepseek-local-key".to_string();
         collection.api_keys.push(CodexLocalAccessApiKey {
+            max_reasoning_effort: None,
             id: "provider_gateway_deepseek".to_string(),
             label: "Provider Gateway: DeepSeek".to_string(),
             key: key.clone(),
             provider_gateway: Some(CodexLocalAccessProviderGateway {
+        auth_scheme: None,
                 base_url: "https://api.deepseek.com/v1".to_string(),
                 api_key: "sk-deepseek".to_string(),
                 upstream_model: "deepseek-v4-pro".to_string(),
@@ -592,6 +663,7 @@
             }),
             model_routing: None,
             inherit_account_pool: Some(false),
+            account_pool_id: None,
             account_ids: vec!["deepseek-account".to_string()],
             priority_account_ids: Vec::new(),
             preferred_account_id: None,
@@ -600,6 +672,8 @@
             excluded_models: Vec::new(),
             token_limit: None,
             token_used: 0,
+            budget: Default::default(),
+            budget_usage: Default::default(),
             enabled: true,
             created_at: 0,
             updated_at: 0,
@@ -764,6 +838,7 @@
         );
 
         let provider_gateway = CodexLocalAccessProviderGateway {
+        auth_scheme: None,
             base_url: "https://relay.example/v1".to_string(),
             api_key: "sk-test".to_string(),
             upstream_model: "upstream-model".to_string(),
@@ -1588,7 +1663,7 @@
     }
 
     #[test]
-    fn sanitize_collection_migrates_legacy_gateway_to_sidecar() {
+    fn sanitize_collection_migrates_legacy_gateway_to_native() {
         let mut collection = test_local_access_collection(Vec::new());
         collection.gateway_mode = CodexLocalAccessGatewayMode::Legacy;
 
@@ -1598,7 +1673,7 @@
         assert!(changed);
         assert_eq!(
             collection.gateway_mode,
-            CodexLocalAccessGatewayMode::Sidecar
+            CodexLocalAccessGatewayMode::Native
         );
     }
 
@@ -1658,6 +1733,7 @@
         let mut api_key = build_local_access_api_key(Some("Provider Gateway"));
         api_key.inherit_account_pool = Some(false);
         api_key.provider_gateway = Some(CodexLocalAccessProviderGateway {
+        auth_scheme: None,
             base_url: "https://api.deepseek.com/v1".to_string(),
             api_key: "sk-test".to_string(),
             upstream_model: "deepseek-v4-pro".to_string(),
@@ -1710,6 +1786,7 @@
         let mut api_key = build_local_access_api_key(Some("Provider Gateway"));
         api_key.inherit_account_pool = Some(false);
         api_key.provider_gateway = Some(CodexLocalAccessProviderGateway {
+        auth_scheme: None,
             base_url: "https://api.deepseek.com/v1".to_string(),
             api_key: "sk-test".to_string(),
             upstream_model: "deepseek-v4-pro".to_string(),
@@ -1808,6 +1885,26 @@
             1_800_000_000_000
         );
         assert_eq!(super::normalize_request_log_time_bound(0), 0);
+    }
+
+    #[test]
+    fn provider_gateway_port_probe_preserves_available_and_busy_results() {
+        assert!(super::provider_gateway_port_probe_allows_reuse(Ok(true)));
+        assert!(!super::provider_gateway_port_probe_allows_reuse(Ok(false)));
+        assert!(!super::provider_gateway_port_probe_allows_reuse(Err(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        )));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn provider_gateway_port_probe_rejects_windows_reserved_port_error() {
+        let error = std::io::Error::from_raw_os_error(10013);
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            !super::provider_gateway_port_probe_allows_reuse(Err(error)),
+            "WSAEACCES must enter the existing persisted-port reassignment path"
+        );
     }
 
     #[tokio::test]
@@ -2112,4 +2209,24 @@
 
         fs::remove_dir_all(profile_dir).expect("cleanup fixture");
         fs::remove_dir_all(gateway_profile_dir).expect("cleanup fixture");
+    }
+
+    #[test]
+    fn takeover_restore_does_not_revive_retired_speed_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = crate::modules::codex_model_catalog_capabilities::FILE_NAME;
+        let current = "model_provider = 'codex_local_access'\nmodel_catalog_json = 'cockpit-model-catalog.json'\n";
+        for reference in [legacy.to_string(), dir.path().join(legacy).to_string_lossy().into_owned()] {
+            let backup = format!("model_catalog_json = '{reference}'\n[profiles.old]\nmodel_catalog_json = '{reference}'\n[profiles.custom]\nmodel_catalog_json = 'user.json'\n");
+            let restored = super::restore_profile_config_toml_from_takeover_backup(
+                dir.path(), Some(current), Some(&backup),
+            ).unwrap().unwrap();
+            let doc = restored.parse::<Document>().unwrap();
+            assert!(doc.get("model_catalog_json").is_none());
+            assert!(!restored.contains(legacy));
+            let custom = super::restore_profile_config_toml_from_takeover_backup(
+                dir.path(), Some(current), Some("model_catalog_json = 'user.json'\n"),
+            ).unwrap().unwrap();
+            assert!(custom.contains("user.json"));
+        }
     }

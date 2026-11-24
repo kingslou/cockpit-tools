@@ -1,10 +1,14 @@
+import { hydrateDurableUiSettings, previewDurableUiSetting, readDurableUiSetting, saveDurableUiSetting } from "./durableUiSettings";
 import { getCodexAccountQuotaError } from "./codexProxyRuntimeError";
 import type { TFunction } from "i18next";
 import type { CodexAccount } from "../types/codex";
 import {
+  getCodexMonthlyCreditUsage,
   getCodexPlanFilterKey,
   getCodexQuotaWindows,
+  getCodexSubscriptionExpiryBucket,
   isCodexApiKeyAccount,
+  isCodexChatgptPlanAccount,
   isCodexNewApiAccount,
   isCodexPendingOAuthAccount,
 } from "../types/codex";
@@ -12,13 +16,18 @@ import type { CodexAccountGroup } from "../services/codexAccountGroupService";
 import { splitValidityFilterValues } from "./accountValidityFilter";
 import { compareCurrentAccountFirst } from "./currentAccountSort";
 import {
-  isCodexClientReauthNoticeOnly,
+  isCodexApiUsableReauthNotice,
   isCodexRefreshTokenReusedAccount,
 } from "./codexSwitchAuthFailure";
-import { normalizeAccountsOverviewScope } from "./accountsOverviewFilterPersistence";
+import {
+  normalizeAccountsOverviewScope,
+  readAccountsOverviewFilterField,
+  saveAccountsOverviewFilterField,
+} from "./accountsOverviewFilterPersistence";
 import {
   persistUserMemoryList,
   readUserMemoryList,
+  restoreUserMemoryList,
   USER_MEMORY_LISTS,
 } from "./userMemory";
 
@@ -55,8 +64,9 @@ export const CODEX_OVERVIEW_FILTER_FIELDS = {
   sortDirection: "sort_direction",
 } as const;
 
-const CODEX_CUSTOM_SORT_ACTIVE_KEY =
+export const CODEX_CUSTOM_SORT_ACTIVE_KEY =
   "agtools.codex.accounts.custom_sort_active.v1";
+export const CODEX_CUSTOM_SORT_RESTORED_EVENT = "codex:custom-sort-restored";
 
 export type CodexOverviewSortDirection = "asc" | "desc";
 
@@ -135,11 +145,7 @@ export function isCodexOverviewAccountSubscriptionExpired(
     return false;
   }
   if (isCodexApiKeyAccount(account)) return false;
-  const until = account.subscription_active_until?.trim();
-  if (!until) return false;
-  const parsed = Date.parse(until);
-  if (Number.isNaN(parsed)) return false;
-  return parsed <= Date.now();
+  return getCodexSubscriptionExpiryBucket(account.subscription_active_until) === "expired";
 }
 
 export function incrementCodexPlanFilterCount(
@@ -167,6 +173,7 @@ export function buildCodexPlanFilterOptions(
     includeZeroQuota?: boolean;
     includeExpired?: boolean;
     pendingLabel?: string;
+    chatgptPlanLabel?: string;
     errorLabel?: string;
     zeroQuotaLabel?: string;
     expiredLabel?: string;
@@ -197,7 +204,7 @@ export function buildCodexPlanFilterOptions(
       usedKeys.add(key);
       result.push({
         value: key,
-        label: `${key} (${getCodexPlanFilterCount(counts, key)})`,
+        label: `${key === 'CHATGPT_PLAN' ? options?.chatgptPlanLabel ?? 'ChatGPT' : key} (${getCodexPlanFilterCount(counts, key)})`,
       });
     });
 
@@ -252,6 +259,10 @@ export function buildCodexOverviewSortOptions(
       label: t("codex.sort.hourly", "按5小时配额"),
     },
     {
+      value: "credits",
+      label: t("common.shared.sort.credits", "按剩余 Credits"),
+    },
+    {
       value: "weekly_reset",
       label: t("codex.sort.weeklyReset", "按周配额重置时间"),
     },
@@ -265,7 +276,7 @@ export function buildCodexOverviewSortOptions(
     },
     {
       value: "custom",
-      label: t("codex.sort.custom", "自定义顺序"),
+      label: t("common.shared.sort.custom"),
     },
   ];
 }
@@ -301,7 +312,7 @@ export function isCodexOverviewAccountAbnormal(
   if (isCodexRefreshTokenReusedAccount(account)) return false;
   // refresh_token 失效只影响官方客户端切号。只要 access_token 仍在 API
   // 服务的安全有效期内，该账号就仍是可用账号，不应计入“授权失败”。
-  if (isCodexClientReauthNoticeOnly(account)) return false;
+  if (isCodexApiUsableReauthNotice(account)) return false;
   if (account.requires_reauth === true) return true;
 
   const rawMessage = getCodexAccountQuotaError(account.quota_error)?.message?.trim() ?? "";
@@ -360,10 +371,17 @@ interface CodexOverviewComparatorOptions {
 }
 
 function getQuotaSortWindow(account: CodexAccount, weekly: boolean) {
+  if (isCodexChatgptPlanAccount(account)) return undefined;
   return getCodexQuotaWindows(account.quota).find((window) => {
     const minutes = window.windowMinutes ?? (window.id === 'secondary' ? 10_080 : 300);
     return (minutes >= 10_079) === weekly;
   });
+}
+
+function getCreditSortValue(account: CodexAccount): number | undefined {
+  if (isCodexApiKeyAccount(account)) return undefined;
+  const credits = getCodexMonthlyCreditUsage(account.quota);
+  return credits?.unlimited ? Number.POSITIVE_INFINITY : credits?.remaining;
 }
 
 export function createCodexOverviewAccountComparator({
@@ -391,6 +409,17 @@ export function createCodexOverviewAccountComparator({
         return leftIndex - rightIndex;
       }
       return right.created_at - left.created_at;
+    }
+
+    if (sortBy === "credits") {
+      const leftCredits = getCreditSortValue(left);
+      const rightCredits = getCreditSortValue(right);
+      if (leftCredits === rightCredits) return 0;
+      if (leftCredits == null) return 1;
+      if (rightCredits == null) return -1;
+      return sortDirection === "desc"
+        ? rightCredits - leftCredits
+        : leftCredits - rightCredits;
     }
 
     const cockpitApiPriority =
@@ -456,6 +485,10 @@ interface FilterCodexOverviewAccountsOptions {
   resolveDisplayName: (account: CodexAccount) => string;
   compareAccounts: (left: CodexAccount, right: CodexAccount) => number;
   isAbnormalAccount?: (account: CodexAccount) => boolean;
+  resolveAccountId?: (account: CodexAccount) => string;
+  resolvePlanKey?: (account: CodexAccount) => string;
+  isZeroQuotaAccount?: (account: CodexAccount) => boolean;
+  isSubscriptionExpiredAccount?: (account: CodexAccount) => boolean;
 }
 
 export function filterAndSortCodexOverviewAccounts({
@@ -469,6 +502,10 @@ export function filterAndSortCodexOverviewAccounts({
   resolveDisplayName,
   compareAccounts,
   isAbnormalAccount = isCodexOverviewAccountAbnormal,
+  resolveAccountId = (account) => account.id,
+  resolvePlanKey = getCodexPlanFilterKey,
+  isZeroQuotaAccount = isCodexOverviewAccountZeroQuota,
+  isSubscriptionExpiredAccount = isCodexOverviewAccountSubscriptionExpired,
 }: FilterCodexOverviewAccountsOptions): CodexAccount[] {
   let result = [...accounts];
   if (searchQuery.trim()) {
@@ -488,9 +525,9 @@ export function filterAndSortCodexOverviewAccounts({
         const matchesSpecial =
           (selectedTypes.has("ERROR") && isAbnormalAccount(account)) ||
           (selectedTypes.has(CODEX_ZERO_QUOTA_FILTER_VALUE) &&
-            isCodexOverviewAccountZeroQuota(account)) ||
+            isZeroQuotaAccount(account)) ||
           (selectedTypes.has(CODEX_EXPIRED_FILTER_VALUE) &&
-            isCodexOverviewAccountSubscriptionExpired(account));
+            isSubscriptionExpiredAccount(account));
         const planKeys = Array.from(selectedTypes).filter(
           (key) =>
             key !== "ERROR" &&
@@ -500,7 +537,7 @@ export function filterAndSortCodexOverviewAccounts({
         if (planKeys.length === 0) {
           return matchesSpecial;
         }
-        const matchesPlan = selectedTypes.has(getCodexPlanFilterKey(account));
+        const matchesPlan = selectedTypes.has(resolvePlanKey(account));
         // Multi-select is OR across plan tiers and special status filters.
         return matchesPlan || matchesSpecial;
       });
@@ -529,7 +566,7 @@ export function filterAndSortCodexOverviewAccounts({
           }
         }
       }
-      result = result.filter((account) => groupAccountIds.has(account.id));
+      result = result.filter((account) => groupAccountIds.has(resolveAccountId(account)));
     }
   }
   if (activeGroupId) {
@@ -538,7 +575,7 @@ export function filterAndSortCodexOverviewAccounts({
       return [];
     }
     const scopedIds = new Set(scopedGroup.accountIds);
-    result = result.filter((account) => scopedIds.has(account.id));
+    result = result.filter((account) => scopedIds.has(resolveAccountId(account)));
   }
   result.sort(compareAccounts);
   return result;
@@ -553,17 +590,25 @@ export function writeCodexCustomSortOrder(accountIds: string[]): void {
 }
 
 export function readCodexCustomSortActive(): boolean {
-  try {
-    return localStorage.getItem(CODEX_CUSTOM_SORT_ACTIVE_KEY) === "1";
-  } catch {
-    return false;
-  }
+  return readDurableUiSetting(CODEX_CUSTOM_SORT_ACTIVE_KEY) === "1";
 }
 
 export function writeCodexCustomSortActive(active: boolean): void {
-  try {
-    localStorage.setItem(CODEX_CUSTOM_SORT_ACTIVE_KEY, active ? "1" : "0");
-  } catch {
-    // ignore persistence failures
+  const value = active ? "1" : "0";
+  if (readDurableUiSetting(CODEX_CUSTOM_SORT_ACTIVE_KEY) !== value) {
+    previewDurableUiSetting(CODEX_CUSTOM_SORT_ACTIVE_KEY, value);
   }
+}
+
+export async function restoreCodexCustomSortOrder(accountIds: string[], active: boolean): Promise<void> {
+  await hydrateDurableUiSettings();
+  await restoreUserMemoryList(USER_MEMORY_LISTS.codexCustomSort, accountIds);
+  const savedSort = readAccountsOverviewFilterField<string>(
+    CODEX_OVERVIEW_FILTER_SCOPE, CODEX_OVERVIEW_FILTER_FIELDS.sortBy, "created_at",
+  );
+  const sortBy = active ? "custom" : savedSort === "custom" ? "created_at" : savedSort;
+  await saveAccountsOverviewFilterField(CODEX_OVERVIEW_FILTER_SCOPE, CODEX_OVERVIEW_FILTER_FIELDS.sortBy, sortBy);
+  // Imports must surface failures instead of reporting that the mode was restored.
+  await saveDurableUiSetting(CODEX_CUSTOM_SORT_ACTIVE_KEY, active ? "1" : "0", true);
+  window.dispatchEvent(new Event(CODEX_CUSTOM_SORT_RESTORED_EVENT));
 }

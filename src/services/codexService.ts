@@ -1,4 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
+import { discoverCodexRemoteServices } from './codexRemoteServiceDiscovery';
+import { codexPathRecoveryKey, withCodexPathRecovery } from '../stores/useCodexPathRecoveryStore';
 import { presentProxyEnginePrerequisite, withProxyEnginePrerequisite } from '../utils/codexProxyEnginePrerequisite';
 import {
   CodexAccount,
@@ -36,12 +38,18 @@ export interface CodexDeviceAuthStartResponse {
 
 /** 列出所有 Codex 账号 */
 export async function listCodexAccounts(): Promise<CodexAccount[]> {
-  return await invoke('list_codex_accounts');
+  const accounts = await invoke<CodexAccount[]>('list_codex_accounts');
+  discoverCodexRemoteServices(accounts);
+  return accounts;
 }
 
 /** 获取当前激活的 Codex 账号 */
 export async function getCurrentCodexAccount(): Promise<CodexAccount | null> {
   return await invoke('get_current_codex_account');
+}
+
+export async function getCodexProfileLifetimeTokens(accountId: string): Promise<number | null> {
+  return invoke('get_codex_profile_lifetime_tokens', { accountId });
 }
 
 /** 获取当前 Codex config.toml 路径 */
@@ -67,6 +75,32 @@ export async function openCodexConfigToml(): Promise<void> {
 /** 获取 Codex config.toml 快捷配置 */
 export async function getCodexQuickConfig(): Promise<CodexQuickConfig> {
   return await invoke('get_codex_quick_config');
+}
+
+interface CodexModelInstructionsSetting {
+  path: string | null;
+  deferred: boolean;
+}
+
+export function getCodexModelInstructions(): Promise<CodexModelInstructionsSetting> {
+  return invoke('get_codex_model_instructions');
+}
+
+export function setCodexModelInstructions(path: string | null): Promise<CodexModelInstructionsSetting> {
+  return invoke('set_codex_model_instructions', { path });
+}
+
+export interface CodexSubagentDefaults {
+  model: string | null;
+  reasoningEffort: string | null;
+}
+
+export function getCodexSubagentDefaults(): Promise<CodexSubagentDefaults> {
+  return invoke('get_codex_subagent_defaults');
+}
+
+export function setCodexSubagentDefaults(defaults: CodexSubagentDefaults): Promise<CodexSubagentDefaults> {
+  return invoke('set_codex_subagent_defaults', { defaults });
 }
 
 /** 保存官方 Codex 实验性上下文管理开关。 */
@@ -104,6 +138,10 @@ export async function saveCodexModelCatalog(
     experimentalModelCatalogModels,
     experimentalModelCatalogDefaultModelId: experimentalModelCatalogDefaultModelId ?? null,
   });
+}
+
+export async function getCodexBaseCatalogSource(): Promise<'downloaded' | 'cache' | 'embedded'> {
+  return invoke('get_codex_base_catalog_source');
 }
 
 export async function getCodexModelReasoningEfforts(
@@ -185,11 +223,6 @@ export async function forceRefreshCodexTokens(accountId: string): Promise<CodexA
   return await invoke<CodexAccount>('force_refresh_codex_tokens', { accountId });
 }
 
-/** 清除官方客户端登录页观测标识，不修改 Token 或远端授权状态。 */
-export async function clearClientAuthObservation(accountId: string): Promise<boolean> {
-  return await invoke<boolean>('codex_clear_client_auth_observation', { accountId });
-}
-
 /** 切换 Codex 账号 */
 export async function switchCodexAccount(
   accountId: string,
@@ -202,71 +235,96 @@ export async function switchCodexAccount(
   console.info('[Codex Switch][Service] invoke switch_codex_account started', {
     accountId,
   });
+  let attempted = false;
   try {
-    window.dispatchEvent(
-      new CustomEvent('codex-switch-progress', {
-        detail: {
-          type: 'start',
-          accountId,
-          stage: 'preparing',
-          progress: 4,
-          launchAfterSwitch: options?.launchAfterSwitch,
-        },
-      }),
-    );
-    if (options?.launchAfterSwitch === true) {
+    const reportStart = (launchAfterSwitch?: boolean) => {
       window.dispatchEvent(
-        new CustomEvent('codex:instance-launch-progress', {
+        new CustomEvent('codex-switch-progress', {
           detail: {
             type: 'start',
-            instanceId: '__default__',
-            instanceName: '',
-            isDefault: true,
             accountId,
-            operation: 'switch-and-start',
-            source: 'switch-service',
+            stage: 'preparing',
             progress: 4,
+            launchAfterSwitch,
           },
         }),
       );
-    }
-    const account = await invoke<CodexAccount>('switch_codex_account', {
+      if (launchAfterSwitch === true) {
+        window.dispatchEvent(
+          new CustomEvent('codex:instance-launch-progress', {
+            detail: {
+              type: 'start',
+              instanceId: '__default__',
+              instanceName: '',
+              isDefault: true,
+              accountId,
+              operation: 'switch-and-start',
+              source: 'switch-service',
+              progress: 4,
+            },
+          }),
+        );
+      }
+    };
+    const args = {
       accountId,
       autoRepairMode: null,
+      pathRecoveryManaged: true,
       reauthTokenGeneration:
         typeof options?.reauthTokenGeneration === 'number' ? options.reauthTokenGeneration : null,
       launchAfterSwitch:
         typeof options?.launchAfterSwitch === 'boolean' ? options.launchAfterSwitch : null,
-    });
-    window.dispatchEvent(
-      new CustomEvent('codex-switch-progress', {
-        detail: {
-          type: 'complete',
-          accountId,
-          stage: 'completed',
-          progress: 100,
+    };
+    let continuedWithoutDesktop = false;
+    const account = await withCodexPathRecovery(
+      () => {
+        attempted = true;
+        reportStart(options?.launchAfterSwitch);
+        return invoke<CodexAccount>('switch_codex_account', args);
+      },
+      {
+        key: codexPathRecoveryKey('switch_codex_account', args),
+        withoutDesktop: options?.launchAfterSwitch === false ? undefined : async () => {
+          attempted = true;
+          reportStart(false);
+          const result = await invoke<CodexAccount>('switch_codex_account', { ...args, launchAfterSwitch: false });
+          continuedWithoutDesktop = true;
+          return result;
         },
-      }),
+      },
     );
-    if (options?.launchAfterSwitch === true) {
+    if (attempted) {
       window.dispatchEvent(
-        new CustomEvent('codex:instance-launch-progress', {
+        new CustomEvent('codex-switch-progress', {
           detail: {
             type: 'complete',
-            instanceId: '__default__',
-            instanceName: '',
-            isDefault: true,
             accountId,
-            operation: 'switch-and-start',
+            stage: 'completed',
             progress: 100,
           },
         }),
       );
+      if (options?.launchAfterSwitch === true) {
+        window.dispatchEvent(
+          new CustomEvent('codex:instance-launch-progress', {
+            detail: {
+              type: continuedWithoutDesktop ? 'cancelled' : 'complete',
+              instanceId: '__default__',
+              instanceName: '',
+              isDefault: true,
+              accountId,
+              operation: 'switch-and-start',
+              progress: 100,
+            },
+          }),
+        );
+      }
     }
     return account;
   } catch (error) {
     presentProxyEnginePrerequisite(error);
     if (String(error).includes('CODEX_START_CANCELLED')) {
+      if (!attempted) throw error;
       const cancelledPayload = {
         type: 'cancelled' as const,
         accountId,
@@ -290,6 +348,7 @@ export async function switchCodexAccount(
       throw error;
     }
     const normalizedError = normalizeCodexSwitchError(error);
+    if (!attempted) throw normalizedError;
     window.dispatchEvent(
       new CustomEvent('codex-switch-progress', {
         detail: {
@@ -435,6 +494,11 @@ export interface CodexBatchImportItem {
   provider?: string | null;
   quotaStatus: string;
   quotaError?: string | null;
+  quotaWindows?: Array<{
+    kind: "hourly" | "weekly" | "relay";
+    percentage: number;
+    windowMinutes?: number | null;
+  }>;
   status: string;
   error?: string | null;
   defaultSelected: boolean;
@@ -605,6 +669,7 @@ export async function addCodexAccountWithApiKey(
   apiSupportsWebsockets?: boolean,
   apiSyncModelCatalogToCodex?: boolean,
   apiModelContextWindows?: Record<string, number>,
+  apiAuthScheme?: "x-api-key" | "bearer",
 ): Promise<CodexAccount> {
   return await invoke('add_codex_account_with_api_key', {
     apiKey,
@@ -615,6 +680,7 @@ export async function addCodexAccountWithApiKey(
     apiModelCatalog: apiModelCatalog ?? null,
     apiSyncModelCatalogToCodex: apiSyncModelCatalogToCodex ?? null,
     apiWireApi: apiWireApi ?? null,
+    apiAuthScheme: apiAuthScheme ?? null,
     apiSupportsWebsockets: apiSupportsWebsockets ?? false,
     apiSupportsVision: apiSupportsVision ?? false,
     apiModelVisionSupport: apiModelVisionSupport ?? {},
@@ -651,6 +717,16 @@ export async function addCodexAccountFromGrok(
   });
 }
 
+export async function addCodexAccountFromZcode(
+  zcodeAccountId: string,
+  accountName?: string | null,
+): Promise<CodexAccount> {
+  return await invoke('add_codex_account_from_zcode', {
+    zcodeAccountId,
+    accountName: accountName ?? null,
+  });
+}
+
 export async function updateCodexApiKeyCredentials(
   accountId: string,
   apiKey: string,
@@ -667,6 +743,7 @@ export async function updateCodexApiKeyCredentials(
   apiSyncModelCatalogToCodex?: boolean,
   accountName?: string,
   apiModelContextWindows?: Record<string, number>,
+  apiAuthScheme?: "x-api-key" | "bearer",
 ): Promise<CodexAccount> {
   return await invoke('update_codex_api_key_credentials', {
     accountId,
@@ -678,6 +755,7 @@ export async function updateCodexApiKeyCredentials(
     apiModelCatalog: apiModelCatalog ?? null,
     apiSyncModelCatalogToCodex: apiSyncModelCatalogToCodex ?? null,
     apiWireApi: apiWireApi ?? null,
+    apiAuthScheme: apiAuthScheme ?? null,
     apiSupportsWebsockets: apiSupportsWebsockets ?? false,
     apiSupportsVision: apiSupportsVision ?? false,
     apiModelVisionSupport: apiModelVisionSupport ?? {},
@@ -696,6 +774,7 @@ export async function syncCodexApiKeyProviderAccounts(input: {
   apiModelCatalog?: string[];
   apiModelContextWindows?: Record<string, number>;
   apiWireApi: CodexProviderWireApi;
+  apiAuthScheme?: "x-api-key" | "bearer";
   apiSupportsWebsockets: boolean;
   apiSupportsVision: boolean;
   apiModelVisionSupport: Record<string, boolean>;
@@ -710,6 +789,7 @@ export async function syncCodexApiKeyProviderAccounts(input: {
     apiModelCatalog: input.apiModelCatalog ?? null,
     apiModelContextWindows: input.apiModelContextWindows ?? null,
     apiWireApi: input.apiWireApi,
+    apiAuthScheme: input.apiAuthScheme ?? null,
     apiSupportsWebsockets: input.apiSupportsWebsockets,
     apiSupportsVision: input.apiSupportsVision,
     apiModelVisionSupport: input.apiModelVisionSupport,

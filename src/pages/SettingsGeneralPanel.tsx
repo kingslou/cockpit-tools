@@ -1,19 +1,29 @@
 import buildConfig from '../../build-config.json';
+import { LaunchPathSettingsButton } from '../components/LaunchPathSettingsButton';
+import { MenuBarLeftClickSetting } from '../components/MenuBarLeftClickSetting';
 import { invoke } from '@tauri-apps/api/core';
 import { normalizeLanguage } from '../i18n';
-import * as accountService from '../services/accountService';
 import { AutoSwitchAccountScopeSelector } from '../components/AutoSwitchAccountScopeSelector';
 import { UI_SCALE_OPTION_STRINGS as UI_SCALE_OPTIONS } from '../utils/uiScale';
 import { setClaudeQuotaDisplayRemainingEnabled } from '../utils/claudeQuotaDisplayPreference';
 import { SettingsAccountTransferSection } from '../components/SettingsAccountTransferSection';
 import type { SideNavLayoutMode } from '../stores/useSideNavLayoutStore';
 import './settings/Settings.css';
-import { Save, FolderOpen, AlertCircle, RefreshCw } from 'lucide-react';
+import { Save, AlertCircle, RefreshCw } from 'lucide-react';
 import type { SettingsPageViewProps } from "./SettingsPageView";
 import { FloatingCardSettings, FloatingCardShowSetting } from "./settings/FloatingCardSettings";
 import { StartupPageSetting } from "./settings/StartupPageSetting";
 import { ThemeColorSetting } from './settings/ThemeColorSetting';
+import { AppBackgroundSettings } from './settings/AppBackgroundSettings';
+import { DataDirectorySetting } from './settings/DataDirectorySetting';
 import { SettingsCodexPlatformPanel } from "./SettingsCodexPlatformPanel";
+import { PlatformSettingsSection } from "./settings/PlatformSettingsSection";
+import {
+  SettingsDropdown,
+  SettingsRefreshPresetDropdown,
+  SettingsThresholdPresetDropdown,
+} from "./settings/SettingsPresetDropdowns";
+import { useUiConfigStore } from "../stores/useUiConfigStore";
 
 
 /** 渲染 SettingsPageView 的 activeTab === 'general' 业务面板。 */
@@ -21,6 +31,7 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
   const {
     antigravityAccountGroups,
     antigravityAppPath,
+    antigravityLegacyAppPath,
     antigravityDualSwitchNoRestartEnabled,
     antigravityLaunchOnSwitch,
     antigravityScopeAccounts,
@@ -45,6 +56,9 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
     autoSwitchEnabled,
     autoSwitchSelectedAccountIds,
     autoSwitchThreshold,
+    agWindowThresholdsEnabled,
+    agFiveHourThreshold,
+    agWeeklyThreshold,
     autoSwitchThresholdCustomMode,
     autoSwitchThresholdIsPreset,
     claudeAppPath,
@@ -57,6 +71,8 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
     claudeQuotaAlertThresholdCustomMode,
     claudeQuotaAlertThresholdIsPreset,
     claudeQuotaDisplayRemaining,
+    claudeShareCodeSessionsOnSwitch,
+    setClaudeShareCodeSessionsOnSwitch,
     closeBehavior,
     codebuddyAppPath,
     codebuddyAutoRefresh,
@@ -133,6 +149,8 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
     loadGeneralConfig,
     loadUpdateSettings,
     menuBarQuotaEnabled,
+    menuBarLeftClickOpensMainWindow,
+    setMenuBarLeftClickOpensMainWindow,
     menuBarQuotaPlatform,
     menuBarQuotaPlatformOptions,
     normalizeNumberInput,
@@ -162,6 +180,7 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
     sanitizeNumberInput,
     saveGrokCliPath,
     setAntigravityAppPath,
+    setAntigravityLegacyAppPath,
     setAntigravityDualSwitchNoRestartEnabled,
     setAntigravityLaunchOnSwitch,
     setAppAutoLaunchEnabled,
@@ -178,6 +197,9 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
     setAutoSwitchEnabled,
     setAutoSwitchSelectedAccountIds,
     setAutoSwitchThreshold,
+    setAgWindowThresholdsEnabled,
+    setAgFiveHourThreshold,
+    setAgWeeklyThreshold,
     setAutoSwitchThresholdCustomMode,
     setClaudeAppPath,
     setClaudeAutoRefresh,
@@ -225,6 +247,7 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
     setGrokQuotaAlertThreshold,
     setGrokSyncOfficialAuthOnSwitch,
     setHideDockIcon,
+    setShowTrayIcon,
     setKiroAppPath,
     setKiroAutoRefresh,
     setKiroAutoRefreshCustomMode,
@@ -341,6 +364,7 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
     traeSoloQuotaAlertThresholdCustomMode,
     traeSoloQuotaAlertThresholdIsPreset,
     trayIconStyle,
+    showTrayIcon,
     uiScale,
     updateRemindersEnabled,
     updateRemindersLoaded,
@@ -365,6 +389,20 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
     workbuddyQuotaAlertThresholdCustomMode,
     workbuddyQuotaAlertThresholdIsPreset,
     workbuddyShareSessionsOnSwitch,
+    minimaxCodeAppPath,
+    minimaxCodeAutoRefresh,
+    minimaxCodeAutoRefreshCustomMode,
+    minimaxCodeAutoRefreshIsPreset,
+    minimaxCodeQuotaAlertEnabled,
+    minimaxCodeQuotaAlertThreshold,
+    minimaxCodeQuotaAlertThresholdCustomMode,
+    minimaxCodeQuotaAlertThresholdIsPreset,
+    setMinimaxCodeAppPath,
+    setMinimaxCodeAutoRefresh,
+    setMinimaxCodeAutoRefreshCustomMode,
+    setMinimaxCodeQuotaAlertEnabled,
+    setMinimaxCodeQuotaAlertThreshold,
+    setMinimaxCodeQuotaAlertThresholdCustomMode,
     zcodeAppPath,
     zcodeAutoRefresh,
     zcodeAutoRefreshCustomMode,
@@ -378,6 +416,8 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
     zedQuotaAlertThresholdCustomMode,
     zedQuotaAlertThresholdIsPreset,
   } = props;
+
+  const { timeDisplayMode, setTimeDisplayMode } = useUiConfigStore();
   return (
           <>
           {(generalLoadFailed || updateSettingsLoadFailed) && (
@@ -398,6 +438,7 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
             </div>
           )}
           <SettingsAccountTransferSection directoryEntryOnly />
+          <AppBackgroundSettings />
           <fieldset
             className="settings-general-fieldset"
             disabled={!generalLoaded}
@@ -411,15 +452,15 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                   <div className="row-desc">{t('settings.general.languageDesc')}</div>
                 </div>
                 <div className="row-control">
-                  <select 
-                    className="settings-select" 
-                    value={language} 
-                    onChange={(e) => setLanguage(normalizeLanguage(e.target.value))}
-                  >
-                    {languageOptions.map((option) => (
-                      <option key={option.value} value={option.value}>{option.label}</option>
-                    ))}
-                  </select>
+                  <SettingsDropdown
+                    value={language}
+                    options={languageOptions.map((option) => ({
+                      value: option.value,
+                      label: option.label,
+                    }))}
+                    onChange={(nextValue) => setLanguage(normalizeLanguage(nextValue))}
+                    ariaLabel={t('settings.general.language')}
+                  />
                 </div>
               </div>
 
@@ -429,15 +470,16 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                   <div className="row-desc">{t('settings.general.themeDesc')}</div>
                 </div>
                 <div className="row-control">
-                  <select 
-                    className="settings-select" 
-                    value={theme} 
-                    onChange={(e) => setTheme(e.target.value)}
-                  >
-                    <option value="light">{t('settings.general.themeLight')}</option>
-                    <option value="dark">{t('settings.general.themeDark')}</option>
-                    <option value="system">{t('settings.general.themeSystem')}</option>
-                  </select>
+                  <SettingsDropdown
+                    value={theme}
+                    options={[
+                      { value: 'light', label: t('settings.general.themeLight') },
+                      { value: 'dark', label: t('settings.general.themeDark') },
+                      { value: 'system', label: t('settings.general.themeSystem') },
+                    ]}
+                    onChange={setTheme}
+                    ariaLabel={t('settings.general.theme')}
+                  />
                 </div>
               </div>
 
@@ -471,15 +513,15 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                   <div className="row-desc">{t('settings.general.defaultTerminalDesc', 'CLI 打开时使用的终端')}</div>
                 </div>
                 <div className="row-control">
-                  <select 
-                    className="settings-select" 
-                    value={defaultTerminal} 
-                    onChange={(e) => setDefaultTerminal(e.target.value)}
-                  >
-                    {terminalOptions.map((option) => (
-                      <option key={option.value} value={option.value}>{option.label}</option>
-                    ))}
-                  </select>
+                  <SettingsDropdown
+                    value={defaultTerminal}
+                    options={terminalOptions.map((option) => ({
+                      value: option.value,
+                      label: option.label,
+                    }))}
+                    onChange={setDefaultTerminal}
+                    ariaLabel={t('settings.general.defaultTerminal', '默认终端')}
+                  />
                 </div>
               </div>
 
@@ -489,14 +531,15 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                   <div className="row-desc">{t('settings.general.sideNavLayoutDesc', '切换原始布局或经典布局')}</div>
                 </div>
                 <div className="row-control">
-                  <select
-                    className="settings-select"
+                  <SettingsDropdown
                     value={sideNavLayoutMode}
-                    onChange={(e) => setSideNavLayoutMode(e.target.value as SideNavLayoutMode)}
-                  >
-                    <option value="original">{t('settings.general.sideNavLayoutOriginal', '原始布局')}</option>
-                    <option value="classic">{t('settings.general.sideNavLayoutClassic', '经典布局')}</option>
-                  </select>
+                    options={[
+                      { value: 'original', label: t('settings.general.sideNavLayoutOriginal', '原始布局') },
+                      { value: 'classic', label: t('settings.general.sideNavLayoutClassic', '经典布局') },
+                    ]}
+                    onChange={(nextValue) => setSideNavLayoutMode(nextValue as SideNavLayoutMode)}
+                    ariaLabel={t('settings.general.sideNavLayout', '侧边栏布局')}
+                  />
                 </div>
               </div>
 
@@ -506,15 +549,15 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                   <div className="row-desc">{t('settings.general.uiScaleDesc')}</div>
                 </div>
                 <div className="row-control">
-                  <select
-                    className="settings-select"
+                  <SettingsDropdown
                     value={uiScale}
-                    onChange={(e) => setUiScale(e.target.value)}
-                  >
-                    {UI_SCALE_OPTIONS.map((value) => (
-                      <option key={value} value={value}>{`${Math.round(Number.parseFloat(value) * 100)}%`}</option>
-                    ))}
-                  </select>
+                    options={UI_SCALE_OPTIONS.map((value) => ({
+                      value,
+                      label: `${Math.round(Number.parseFloat(value) * 100)}%`,
+                    }))}
+                    onChange={setUiScale}
+                    ariaLabel={t('settings.general.uiScale')}
+                  />
                 </div>
               </div>
 
@@ -524,15 +567,19 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                   <div className="row-desc">{t('settings.general.closeBehaviorDesc')}</div>
                 </div>
                 <div className="row-control">
-                  <select 
-                    className="settings-select" 
-                    value={closeBehavior} 
-                    onChange={(e) => setCloseBehavior(e.target.value as 'ask' | 'minimize' | 'quit')}
-                  >
-                    <option value="ask">{t('settings.general.closeBehaviorAsk')}</option>
-                    <option value="minimize">{t('settings.general.closeBehaviorMinimize')}</option>
-                    <option value="quit">{t('settings.general.closeBehaviorQuit')}</option>
-                  </select>
+                  <SettingsDropdown
+                    value={closeBehavior}
+                    options={[
+                      { value: 'ask', label: t('settings.general.closeBehaviorAsk') },
+                      {
+                        value: 'minimize',
+                        label: t(showTrayIcon ? 'settings.general.closeBehaviorMinimize' : 'closeDialog.minimizeWindow'),
+                      },
+                      { value: 'quit', label: t('settings.general.closeBehaviorQuit') },
+                    ]}
+                    onChange={(nextValue) => setCloseBehavior(nextValue as 'ask' | 'minimize' | 'quit')}
+                    ariaLabel={t('settings.general.closeBehavior')}
+                  />
                 </div>
               </div>
 
@@ -549,14 +596,15 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                   </div>
                 </div>
                 <div className="row-control">
-                  <select
-                    className="settings-select"
+                  <SettingsDropdown
                     value={startupMinimized ? 'true' : 'false'}
-                    onChange={(e) => setStartupMinimized(e.target.value === 'true')}
-                  >
-                    <option value="false">{t('common.disable', '停用')}</option>
-                    <option value="true">{t('common.enable', '启用')}</option>
-                  </select>
+                    options={[
+                      { value: 'false', label: t('common.disable', '停用') },
+                      { value: 'true', label: t('common.enable', '启用') },
+                    ]}
+                    onChange={(nextValue) => setStartupMinimized(nextValue === 'true')}
+                    ariaLabel={t('settings.general.startupMinimized', '启动后自动最小化')}
+                  />
                 </div>
               </div>
 
@@ -586,22 +634,41 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
 
               <div className="settings-row">
                 <div className="row-label">
+                  <div className="row-title">{t('settings.general.timeDisplayMode', '时间显示')}</div>
+                  <div className="row-desc">{t('settings.general.timeDisplayModeDesc', '账号卡片与列表中的时间区域显示内容（默认切换时间）')}</div>
+                </div>
+                <div className="row-control">
+                  <SettingsDropdown
+                    value={timeDisplayMode}
+                    options={[
+                      { value: 'switch', label: t('accounts.lastSwitchTime', '切换时间') },
+                      { value: 'refresh', label: t('accounts.refreshTime', '刷新时间') },
+                    ]}
+                    onChange={(nextValue) => setTimeDisplayMode(nextValue as 'switch' | 'refresh')}
+                    ariaLabel={t('settings.general.timeDisplayMode', '时间显示')}
+                  />
+                </div>
+              </div>
+
+              <div className="settings-row">
+                <div className="row-label">
                   <div className="row-title">{t('settings.general.autoUpdate')}</div>
                   <div className="row-desc">{t('settings.general.autoUpdateDesc')}</div>
                 </div>
                 <div className="row-control">
-                  <select
-                    className="settings-select"
+                  <SettingsDropdown
                     value={autoInstall ? 'true' : 'false'}
                     disabled={!buildConfig.automaticUpdatesEnabled || !autoInstallLoaded}
-                    onChange={(e) => {
+                    options={[
+                      { value: 'false', label: t('settings.general.autoUpdateOff') },
+                      { value: 'true', label: t('settings.general.autoUpdateOn') },
+                    ]}
+                    onChange={(nextValue) => {
                       autoInstallTouchedRef.current = true;
-                      setAutoInstall(e.target.value === 'true');
+                      setAutoInstall(nextValue === 'true');
                     }}
-                  >
-                    <option value="false">{t('settings.general.autoUpdateOff')}</option>
-                    <option value="true">{t('settings.general.autoUpdateOn')}</option>
-                  </select>
+                    ariaLabel={t('settings.general.autoUpdate')}
+                  />
                 </div>
               </div>
 
@@ -611,18 +678,37 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                   <div className="row-desc">{t('settings.general.updateReminderDesc')}</div>
                 </div>
                 <div className="row-control">
-                  <select
-                    className="settings-select"
+                  <SettingsDropdown
                     value={updateRemindersEnabled ? 'true' : 'false'}
                     disabled={!buildConfig.automaticUpdatesEnabled || !updateRemindersLoaded}
-                    onChange={(e) => {
+                    options={[
+                      { value: 'true', label: t('settings.general.updateReminderOn') },
+                      { value: 'false', label: t('settings.general.updateReminderOff') },
+                    ]}
+                    onChange={(nextValue) => {
                       updateRemindersTouchedRef.current = true;
-                      setUpdateRemindersEnabled(e.target.value === 'true');
+                      setUpdateRemindersEnabled(nextValue === 'true');
                     }}
-                  >
-                    <option value="true">{t('settings.general.updateReminderOn')}</option>
-                    <option value="false">{t('settings.general.updateReminderOff')}</option>
-                  </select>
+                    ariaLabel={t('settings.general.updateReminder')}
+                  />
+                </div>
+              </div>
+
+              <div className="settings-row">
+                <div className="row-label">
+                  <div className="row-title">{t('settings.general.showTrayIcon')}</div>
+                  <div className="row-desc">{t('settings.general.showTrayIconDesc')}</div>
+                </div>
+                <div className="row-control">
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      aria-label={t('settings.general.showTrayIcon')}
+                      checked={showTrayIcon}
+                      onChange={(event) => setShowTrayIcon(event.target.checked)}
+                    />
+                    <span className="slider"></span>
+                  </label>
                 </div>
               </div>
 
@@ -641,18 +727,15 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                       </div>
                     </div>
                     <div className="row-control">
-                      <select
-                        className="settings-select"
+                      <SettingsDropdown
                         value={hideDockIcon ? 'true' : 'false'}
-                        onChange={(e) => setHideDockIcon(e.target.value === 'true')}
-                      >
-                        <option value="false">
-                          {t('settings.general.hideDockIconOff', '否（显示Dock图标）')}
-                        </option>
-                        <option value="true">
-                          {t('settings.general.hideDockIconOn', '是（隐藏Dock图标）')}
-                        </option>
-                      </select>
+                        options={[
+                          { value: 'false', label: t('settings.general.hideDockIconOff', '否（显示Dock图标）') },
+                          { value: 'true', label: t('settings.general.hideDockIconOn', '是（隐藏Dock图标）') },
+                        ]}
+                        onChange={(nextValue) => setHideDockIcon(nextValue === 'true')}
+                        ariaLabel={t('settings.general.hideDockIcon', '是否隐藏Dock图标（仅 macOS）')}
+                      />
                     </div>
                   </div>
 
@@ -669,22 +752,26 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                       </div>
                     </div>
                     <div className="row-control">
-                      <select
-                        className="settings-select"
+                      <SettingsDropdown
                         value={trayIconStyle}
-                        onChange={(e) =>
-                          setTrayIconStyle(e.target.value === 'color' ? 'color' : 'template')
+                        disabled={!showTrayIcon}
+                        options={[
+                          { value: 'template', label: t('settings.general.trayIconStyleTemplate', '单色图标') },
+                          { value: 'color', label: t('settings.general.trayIconStyleColor', '彩色图标') },
+                        ]}
+                        onChange={(nextValue) =>
+                          setTrayIconStyle(nextValue === 'color' ? 'color' : 'template')
                         }
-                      >
-                        <option value="template">
-                          {t('settings.general.trayIconStyleTemplate', '单色图标')}
-                        </option>
-                        <option value="color">
-                          {t('settings.general.trayIconStyleColor', '彩色图标')}
-                        </option>
-                      </select>
+                        ariaLabel={t('settings.general.trayIconStyle', '菜单栏图标样式（仅 macOS）')}
+                      />
                     </div>
                   </div>
+
+                  <MenuBarLeftClickSetting
+                    opensMainWindow={menuBarLeftClickOpensMainWindow}
+                    disabled={!showTrayIcon}
+                    onChange={setMenuBarLeftClickOpensMainWindow}
+                  />
 
                   <div className="settings-row">
                     <div className="row-label">
@@ -692,10 +779,10 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         {t('settings.general.menuBarQuota', '菜单栏显示实时额度')}
                       </div>
                       <div className="row-desc">
-                        {menuBarQuotaEnabled
+                        {showTrayIcon && menuBarQuotaEnabled
                           ? t(
                               'settings.general.menuBarQuotaEnabledDesc',
-                              '已启用 · {{platform}} · 显示该平台当前账号剩余额度（多条取最低）',
+                              '已启用 · {{platform}} · 显示该平台当前账号的可用额度',
                               {
                                 platform:
                                   menuBarQuotaPlatformOptions.find(
@@ -710,21 +797,23 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                       </div>
                     </div>
                     <div className="row-control">
-                      <select
-                        className="settings-select"
-                        value={menuBarQuotaEnabled ? 'true' : 'false'}
-                        onChange={(e) => {
-                          if (e.target.value === 'true') {
+                      <SettingsDropdown
+                        value={showTrayIcon && menuBarQuotaEnabled ? 'true' : 'false'}
+                        disabled={!showTrayIcon}
+                        options={[
+                          { value: 'false', label: t('common.disable', '停用') },
+                          { value: 'true', label: t('common.enable', '启用') },
+                        ]}
+                        onChange={(nextValue) => {
+                          if (nextValue === 'true') {
                             openMenuBarQuotaModal(menuBarQuotaEnabled ? 'edit' : 'enable');
                             return;
                           }
                           setMenuBarQuotaEnabled(false);
                         }}
-                      >
-                        <option value="false">{t('common.disable', '停用')}</option>
-                        <option value="true">{t('common.enable', '启用')}</option>
-                      </select>
-                      {menuBarQuotaEnabled ? (
+                        ariaLabel={t('settings.general.menuBarQuota', '菜单栏显示实时额度')}
+                      />
+                      {showTrayIcon && menuBarQuotaEnabled ? (
                         <button
                           type="button"
                           className="btn btn-secondary"
@@ -749,14 +838,15 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                   <div className="row-desc">{t('settings.general.appAutoLaunchDesc')}</div>
                 </div>
                 <div className="row-control">
-                  <select
-                    className="settings-select"
+                  <SettingsDropdown
                     value={appAutoLaunchEnabled ? 'true' : 'false'}
-                    onChange={(e) => setAppAutoLaunchEnabled(e.target.value === 'true')}
-                  >
-                    <option value="false">{t('common.disable', '停用')}</option>
-                    <option value="true">{t('common.enable', '启用')}</option>
-                  </select>
+                    options={[
+                      { value: 'false', label: t('common.disable', '停用') },
+                      { value: 'true', label: t('common.enable', '启用') },
+                    ]}
+                    onChange={(nextValue) => setAppAutoLaunchEnabled(nextValue === 'true')}
+                    ariaLabel={t('settings.general.appAutoLaunch')}
+                  />
                 </div>
               </div>
 
@@ -925,17 +1015,7 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
 
               <FloatingCardShowSetting />
 
-              <div className="settings-row">
-                <div className="row-label">
-                  <div className="row-title">{t('settings.general.dataDir')}</div>
-                  <div className="row-desc">{t('settings.general.dataDirDesc')}</div>
-                </div>
-                <div className="row-control">
-                  <button className="btn btn-secondary" onClick={() => accountService.openDataFolder()}>
-                    <FolderOpen size={16} />{t('common.open')}
-                  </button>
-                </div>
-              </div>
+              <DataDirectorySetting />
 
               <div className="settings-row">
                 <div className="row-label">
@@ -1028,9 +1108,10 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
               </div>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column' }}>
-              <div style={{ order: platformSettingsOrder.antigravity }}>
+              <PlatformSettingsSection platformId={'antigravity'} order={platformSettingsOrder.antigravity}>
                 <div className="group-title">{t('settings.general.antigravitySettingsTitle', 'Antigravity IDE 设置')}</div>
                 <div className="settings-group">
+                  <div className="settings-row"><LaunchPathSettingsButton app="antigravity_cli" /></div>
               <div className="settings-row">
                 <div className="row-label">
                   <div className="row-title">{t('settings.general.autoRefresh')}</div>
@@ -1065,33 +1146,14 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         <span className="settings-input-unit">{t('settings.general.minutes')}</span>
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
-                        style={{ minWidth: '120px', width: 'auto' }}
+                      <SettingsRefreshPresetDropdown
                         value={autoRefresh}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setAutoRefreshCustomMode(true);
-                            setAutoRefresh(autoRefresh !== '-1' ? autoRefresh : '1');
-                            return;
-                          }
-                          setAutoRefreshCustomMode(false);
-                          setAutoRefresh(val);
-                        }}
-                      >
-                        {!autoRefreshIsPreset && (
-                          <option value={autoRefresh}>
-                            {autoRefresh} {t('settings.general.minutes')}
-                          </option>
-                        )}
-                        <option value="-1" disabled={hasActiveResetTasks}>{t('settings.general.autoRefreshDisabled')}</option>
-                        <option value="2">2 {t('settings.general.minutes')}</option>
-                        <option value="5" disabled={hasActiveResetTasks}>5 {t('settings.general.minutes')}</option>
-                        <option value="10" disabled={hasActiveResetTasks}>10 {t('settings.general.minutes')}</option>
-                        <option value="15" disabled={hasActiveResetTasks}>15 {t('settings.general.minutes')}</option>
-                        <option value="custom" disabled={hasActiveResetTasks}>{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={autoRefreshIsPreset}
+                        setValue={setAutoRefresh}
+                        setCustomMode={setAutoRefreshCustomMode}
+                        disabledNonPreset={hasActiveResetTasks}
+                        ariaLabel={t('settings.general.autoRefresh')}
+                      />
                     )}
                   </div>
                   
@@ -1128,8 +1190,7 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                   </div>
                   <div className="row-desc">
                     {t(
-                      'settings.general.antigravityLaunchOnSwitchDesc',
-                      '关闭后切号只写入 Antigravity 默认账号数据，不会关闭、启动或重启应用。',
+                      'antigravityLaunch.quickSwitchSetting',
                     )}
                   </div>
                 </div>
@@ -1145,40 +1206,45 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                 </div>
               </div>
 
-	              <div className="settings-row">
-	                <div className="row-label">
-	                  <div className="row-title">{t('settings.general.antigravityAppPath', 'Antigravity IDE 启动路径')}</div>
-                  <div className="row-desc">{t('settings.general.codexAppPathDesc', '留空则使用默认路径')}</div>
-                </div>
-                <div className="row-control row-control--grow">
-                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flex: 1 }}>
-                    <input
-                      type="text"
-                      className="settings-input settings-input--path"
-                      value={antigravityAppPath}
-                      placeholder={t('settings.general.codexAppPathPlaceholder', '默认路径')}
-                      onChange={(e) => setAntigravityAppPath(e.target.value)}
-                    />
-                    <button
-                      className="btn btn-secondary"
-                      onClick={() => handlePickAppPath('antigravity')}
-                      disabled={isAppPathResetDetecting('antigravity')}
-                    >
-                      {t('settings.general.codexPathSelect', '选择')}
-                    </button>
-                    <button
-                      className="btn btn-secondary"
-                      onClick={() => handleResetAppPath('antigravity')}
-                      disabled={isAppPathResetDetecting('antigravity')}
-                    >
-                      <RefreshCw size={16} className={isAppPathResetDetecting('antigravity') ? 'spin' : undefined} />
-                      {isAppPathResetDetecting('antigravity')
-                        ? t('common.loading', '加载中...')
-                        : getResetLabelByTarget('antigravity')}
-                    </button>
+              {([
+                ['antigravity_legacy', 'Antigravity', antigravityLegacyAppPath, setAntigravityLegacyAppPath],
+                ['antigravity', 'Antigravity IDE', antigravityAppPath, setAntigravityAppPath],
+              ] as const).map(([target, appName, path, setPath]) => (
+                <div className="settings-row" key={target}>
+                  <div className="row-label">
+                    <div className="row-title">{t('settings.general.antigravityAppPath', { appName })}</div>
+                    <div className="row-desc">{t('settings.general.codexAppPathDesc', '留空则使用默认路径')}</div>
+                  </div>
+                  <div className="row-control row-control--grow">
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flex: 1 }}>
+                      <input
+                        type="text"
+                        className="settings-input settings-input--path"
+                        value={path}
+                        placeholder={t('settings.general.codexAppPathPlaceholder', '默认路径')}
+                        onChange={(e) => setPath(e.target.value)}
+                      />
+                      <button
+                        className="btn btn-secondary"
+                        onClick={() => handlePickAppPath(target)}
+                        disabled={isAppPathResetDetecting(target)}
+                      >
+                        {t('settings.general.codexPathSelect', '选择')}
+                      </button>
+                      <button
+                        className="btn btn-secondary"
+                        onClick={() => handleResetAppPath(target)}
+                        disabled={isAppPathResetDetecting(target)}
+                      >
+                        <RefreshCw size={16} className={isAppPathResetDetecting(target) ? 'spin' : undefined} />
+                        {isAppPathResetDetecting(target)
+                          ? t('common.loading', '加载中...')
+                          : getResetLabelByTarget(target)}
+                      </button>
+                    </div>
                   </div>
                 </div>
-              </div>
+              ))}
 
               {antigravitySeamlessSwitchUnlocked && (
                 <div className="settings-row">
@@ -1261,33 +1327,50 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         <span className="settings-input-unit">%</span>
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
+                      <SettingsThresholdPresetDropdown
                         value={autoSwitchThreshold}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setAutoSwitchThresholdCustomMode(true);
-                            setAutoSwitchThreshold(autoSwitchThreshold || '20');
-                            return;
-                          }
-                          setAutoSwitchThresholdCustomMode(false);
-                          setAutoSwitchThreshold(val);
-                        }}
-                      >
-                        {!autoSwitchThresholdIsPreset && (
-                          <option value={autoSwitchThreshold}>{autoSwitchThreshold}%</option>
-                        )}
-                        <option value="0">0%</option>
-                        <option value="20">20%</option>
-                        <option value="40">40%</option>
-                        <option value="60">60%</option>
-                        <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={autoSwitchThresholdIsPreset}
+                        setValue={setAutoSwitchThreshold}
+                        setCustomMode={setAutoSwitchThresholdCustomMode}
+                      />
                     )}
                   </div>
                 </div>
               )}
+              {autoSwitchEnabled && (
+                <div className="settings-row">
+                  <div className="row-label">
+                    <div className="row-title">{t('quickSettings.autoSwitch.windowThresholdsEnable')}</div>
+                    <div className="row-desc">{t('quickSettings.autoSwitch.windowThresholdsHint')}</div>
+                  </div>
+                  <div className="row-control">
+                    <label className="switch">
+                      <input type="checkbox" checked={agWindowThresholdsEnabled}
+                        aria-label={t('quickSettings.autoSwitch.windowThresholdsEnable')}
+                        onChange={(event) => setAgWindowThresholdsEnabled(event.target.checked)} />
+                      <span className="slider" />
+                    </label>
+                  </div>
+                </div>
+              )}
+              {autoSwitchEnabled && agWindowThresholdsEnabled && ([
+                ['fiveHourThreshold', agFiveHourThreshold, setAgFiveHourThreshold],
+                ['weeklyThreshold', agWeeklyThreshold, setAgWeeklyThreshold],
+              ] as const).map(([key, value, setValue]) => {
+                const label = t(`quickSettings.autoSwitch.${key}`);
+                return (
+                  <div className="settings-row" key={key}>
+                    <div className="row-label"><div className="row-title">{label}</div></div>
+                    <div className="row-control settings-inline-input">
+                      <input type="number" min={0} max={100} value={value} aria-label={label}
+                        className="settings-select settings-select--input-mode settings-select--with-unit"
+                        onChange={(event) => setValue(sanitizeNumberInput(event.target.value))}
+                        onBlur={() => setValue(normalizeNumberInput(value || '5', 0, 100))} />
+                      <span className="settings-input-unit">%</span>
+                    </div>
+                  </div>
+                );
+              })}
               {autoSwitchEnabled && (
                 <div className="settings-row">
                   <div className="row-label">
@@ -1348,31 +1431,15 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         />
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
+                      <SettingsThresholdPresetDropdown
                         value={autoSwitchCreditsThreshold}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setAutoSwitchCreditsThresholdCustomMode(true);
-                            setAutoSwitchCreditsThreshold(autoSwitchCreditsThreshold || '5');
-                            return;
-                          }
-                          setAutoSwitchCreditsThresholdCustomMode(false);
-                          setAutoSwitchCreditsThreshold(val);
-                        }}
-                      >
-                        {!autoSwitchCreditsThresholdIsPreset && (
-                          <option value={autoSwitchCreditsThreshold}>
-                            {autoSwitchCreditsThreshold}
-                          </option>
-                        )}
-                        <option value="0">0</option>
-                        <option value="5">5</option>
-                        <option value="10">10</option>
-                        <option value="20">20</option>
-                        <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={autoSwitchCreditsThresholdIsPreset}
+                        setValue={setAutoSwitchCreditsThreshold}
+                        setCustomMode={setAutoSwitchCreditsThresholdCustomMode}
+                        presets={['0', '5', '10', '20']}
+                        defaultCustomValue="5"
+                        unit=""
+                      />
                     )}
                   </div>
                 </div>
@@ -1452,44 +1519,28 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         <span className="settings-input-unit">%</span>
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
+                      <SettingsThresholdPresetDropdown
                         value={quotaAlertThreshold}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setQuotaAlertThresholdCustomMode(true);
-                            setQuotaAlertThreshold(quotaAlertThreshold || '20');
-                            return;
-                          }
-                          setQuotaAlertThresholdCustomMode(false);
-                          setQuotaAlertThreshold(val);
-                        }}
-                      >
-                        {!quotaAlertThresholdIsPreset && (
-                          <option value={quotaAlertThreshold}>{quotaAlertThreshold}%</option>
-                        )}
-                        <option value="0">0%</option>
-                        <option value="20">20%</option>
-                        <option value="40">40%</option>
-                        <option value="60">60%</option>
-                        <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={quotaAlertThresholdIsPreset}
+                        setValue={setQuotaAlertThreshold}
+                        setCustomMode={setQuotaAlertThresholdCustomMode}
+                      />
                     )}
                   </div>
                 </div>
               )}
             </div>
 
-              </div>
+              </PlatformSettingsSection>
 
               <SettingsCodexPlatformPanel {...props} />
 
-              <div style={{ order: platformSettingsOrder.claude_manager }}>
+              <PlatformSettingsSection platformId={'claude_manager'} order={platformSettingsOrder.claude_manager}>
                 <div className="group-title">
                   {t('settings.general.claudeSettingsTitle', 'Claude 设置')}
                 </div>
                 <div className="settings-group">
+                  <div className="settings-row"><LaunchPathSettingsButton app="claude_cli" /></div>
                   {renderPlatformAutoRefreshRow({
                     title: t(
                       'settings.general.claudeAutoRefresh',
@@ -1507,6 +1558,25 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                   })}
                   {renderCurrentAccountRefreshRow('claude')}
                   {renderAccountLevelRefreshConfig('claude')}
+                  {isMacOS && (
+                    <div className="settings-row">
+                      <div className="row-label">
+                        <div className="row-title">{t('settings.general.claudeShareCodeSessionsOnSwitch')}</div>
+                        <div className="row-desc">{t('settings.general.claudeShareCodeSessionsOnSwitchDesc')}</div>
+                      </div>
+                      <div className="row-control">
+                        <label className="switch">
+                          <input
+                            type="checkbox"
+                            aria-label={t('settings.general.claudeShareCodeSessionsOnSwitch')}
+                            checked={claudeShareCodeSessionsOnSwitch}
+                            onChange={(event) => setClaudeShareCodeSessionsOnSwitch(event.target.checked)}
+                          />
+                          <span className="slider" />
+                        </label>
+                      </div>
+                    </div>
+                  )}
                   <div className="settings-row">
                     <div className="row-label">
                       <div className="row-title">
@@ -1628,9 +1698,9 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                     isPreset: claudeQuotaAlertThresholdIsPreset,
                   })}
                 </div>
-              </div>
+              </PlatformSettingsSection>
 
-              <div style={{ order: platformSettingsOrder['github-copilot'] }}>
+              <PlatformSettingsSection platformId={'github-copilot'} order={platformSettingsOrder['github-copilot']}>
                 <div className="group-title">{t('settings.general.githubCopilotSettingsTitle', 'GitHub Copilot 设置')}</div>
                 <div className="settings-group">
               <div className="settings-row">
@@ -1667,33 +1737,12 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         <span className="settings-input-unit">{t('settings.general.minutes')}</span>
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
-                        style={{ minWidth: '120px', width: 'auto' }}
+                      <SettingsRefreshPresetDropdown
                         value={ghcpAutoRefresh}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setGhcpAutoRefreshCustomMode(true);
-                            setGhcpAutoRefresh(ghcpAutoRefresh !== '-1' ? ghcpAutoRefresh : '1');
-                            return;
-                          }
-                          setGhcpAutoRefreshCustomMode(false);
-                          setGhcpAutoRefresh(val);
-                        }}
-                      >
-                        {!ghcpAutoRefreshIsPreset && (
-                          <option value={ghcpAutoRefresh}>
-                            {ghcpAutoRefresh} {t('settings.general.minutes')}
-                          </option>
-                        )}
-                        <option value="-1">{t('settings.general.autoRefreshDisabled')}</option>
-                        <option value="2">2 {t('settings.general.minutes')}</option>
-                        <option value="5">5 {t('settings.general.minutes')}</option>
-                        <option value="10">10 {t('settings.general.minutes')}</option>
-                        <option value="15">15 {t('settings.general.minutes')}</option>
-                        <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={ghcpAutoRefreshIsPreset}
+                        setValue={setGhcpAutoRefresh}
+                        setCustomMode={setGhcpAutoRefreshCustomMode}
+                      />
                     )}
                   </div>
                 </div>
@@ -1787,38 +1836,21 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         <span className="settings-input-unit">%</span>
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
+                      <SettingsThresholdPresetDropdown
                         value={ghcpQuotaAlertThreshold}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setGhcpQuotaAlertThresholdCustomMode(true);
-                            setGhcpQuotaAlertThreshold(ghcpQuotaAlertThreshold || '20');
-                            return;
-                          }
-                          setGhcpQuotaAlertThresholdCustomMode(false);
-                          setGhcpQuotaAlertThreshold(val);
-                        }}
-                      >
-                        {!ghcpQuotaAlertThresholdIsPreset && (
-                          <option value={ghcpQuotaAlertThreshold}>{ghcpQuotaAlertThreshold}%</option>
-                        )}
-                        <option value="0">0%</option>
-                        <option value="20">20%</option>
-                        <option value="40">40%</option>
-                        <option value="60">60%</option>
-                        <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={ghcpQuotaAlertThresholdIsPreset}
+                        setValue={setGhcpQuotaAlertThreshold}
+                        setCustomMode={setGhcpQuotaAlertThresholdCustomMode}
+                      />
                     )}
                   </div>
                 </div>
               )}
             </div>
 
-              </div>
+              </PlatformSettingsSection>
 
-              <div style={{ order: platformSettingsOrder.windsurf }}>
+              <PlatformSettingsSection platformId={'windsurf'} order={platformSettingsOrder.windsurf}>
                 <div className="group-title">{t('settings.general.windsurfSettingsTitle', 'Windsurf 设置')}</div>
                 <div className="settings-group">
               <div className="settings-row">
@@ -1855,33 +1887,12 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         <span className="settings-input-unit">{t('settings.general.minutes')}</span>
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
-                        style={{ minWidth: '120px', width: 'auto' }}
+                      <SettingsRefreshPresetDropdown
                         value={windsurfAutoRefresh}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setWindsurfAutoRefreshCustomMode(true);
-                            setWindsurfAutoRefresh(windsurfAutoRefresh !== '-1' ? windsurfAutoRefresh : '1');
-                            return;
-                          }
-                          setWindsurfAutoRefreshCustomMode(false);
-                          setWindsurfAutoRefresh(val);
-                        }}
-                      >
-                        {!windsurfAutoRefreshIsPreset && (
-                          <option value={windsurfAutoRefresh}>
-                            {windsurfAutoRefresh} {t('settings.general.minutes')}
-                          </option>
-                        )}
-                        <option value="-1">{t('settings.general.autoRefreshDisabled')}</option>
-                        <option value="2">2 {t('settings.general.minutes')}</option>
-                        <option value="5">5 {t('settings.general.minutes')}</option>
-                        <option value="10">10 {t('settings.general.minutes')}</option>
-                        <option value="15">15 {t('settings.general.minutes')}</option>
-                        <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={windsurfAutoRefreshIsPreset}
+                        setValue={setWindsurfAutoRefresh}
+                        setCustomMode={setWindsurfAutoRefreshCustomMode}
+                      />
                     )}
                   </div>
                 </div>
@@ -1975,38 +1986,21 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         <span className="settings-input-unit">%</span>
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
+                      <SettingsThresholdPresetDropdown
                         value={windsurfQuotaAlertThreshold}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setWindsurfQuotaAlertThresholdCustomMode(true);
-                            setWindsurfQuotaAlertThreshold(windsurfQuotaAlertThreshold || '20');
-                            return;
-                          }
-                          setWindsurfQuotaAlertThresholdCustomMode(false);
-                          setWindsurfQuotaAlertThreshold(val);
-                        }}
-                      >
-                        {!windsurfQuotaAlertThresholdIsPreset && (
-                          <option value={windsurfQuotaAlertThreshold}>{windsurfQuotaAlertThreshold}%</option>
-                        )}
-                        <option value="0">0%</option>
-                        <option value="20">20%</option>
-                        <option value="40">40%</option>
-                        <option value="60">60%</option>
-                        <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={windsurfQuotaAlertThresholdIsPreset}
+                        setValue={setWindsurfQuotaAlertThreshold}
+                        setCustomMode={setWindsurfQuotaAlertThresholdCustomMode}
+                      />
                     )}
                   </div>
                 </div>
               )}
             </div>
 
-              </div>
+              </PlatformSettingsSection>
 
-              <div style={{ order: platformSettingsOrder.kiro }}>
+              <PlatformSettingsSection platformId={'kiro'} order={platformSettingsOrder.kiro}>
                 <div className="group-title">{t('settings.general.kiroSettingsTitle', 'Kiro 设置')}</div>
                 <div className="settings-group">
               <div className="settings-row">
@@ -2043,33 +2037,12 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         <span className="settings-input-unit">{t('settings.general.minutes')}</span>
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
-                        style={{ minWidth: '120px', width: 'auto' }}
+                      <SettingsRefreshPresetDropdown
                         value={kiroAutoRefresh}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setKiroAutoRefreshCustomMode(true);
-                            setKiroAutoRefresh(kiroAutoRefresh !== '-1' ? kiroAutoRefresh : '1');
-                            return;
-                          }
-                          setKiroAutoRefreshCustomMode(false);
-                          setKiroAutoRefresh(val);
-                        }}
-                      >
-                        {!kiroAutoRefreshIsPreset && (
-                          <option value={kiroAutoRefresh}>
-                            {kiroAutoRefresh} {t('settings.general.minutes')}
-                          </option>
-                        )}
-                        <option value="-1">{t('settings.general.autoRefreshDisabled')}</option>
-                        <option value="2">2 {t('settings.general.minutes')}</option>
-                        <option value="5">5 {t('settings.general.minutes')}</option>
-                        <option value="10">10 {t('settings.general.minutes')}</option>
-                        <option value="15">15 {t('settings.general.minutes')}</option>
-                        <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={kiroAutoRefreshIsPreset}
+                        setValue={setKiroAutoRefresh}
+                        setCustomMode={setKiroAutoRefreshCustomMode}
+                      />
                     )}
                   </div>
                 </div>
@@ -2163,39 +2136,23 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         <span className="settings-input-unit">%</span>
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
+                      <SettingsThresholdPresetDropdown
                         value={kiroQuotaAlertThreshold}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setKiroQuotaAlertThresholdCustomMode(true);
-                            setKiroQuotaAlertThreshold(kiroQuotaAlertThreshold || '20');
-                            return;
-                          }
-                          setKiroQuotaAlertThresholdCustomMode(false);
-                          setKiroQuotaAlertThreshold(val);
-                        }}
-                      >
-                        {!kiroQuotaAlertThresholdIsPreset && (
-                          <option value={kiroQuotaAlertThreshold}>{kiroQuotaAlertThreshold}%</option>
-                        )}
-                        <option value="0">0%</option>
-                        <option value="20">20%</option>
-                        <option value="40">40%</option>
-                        <option value="60">60%</option>
-                        <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={kiroQuotaAlertThresholdIsPreset}
+                        setValue={setKiroQuotaAlertThreshold}
+                        setCustomMode={setKiroQuotaAlertThresholdCustomMode}
+                      />
                     )}
                   </div>
                 </div>
               )}
             </div>
-              </div>
+              </PlatformSettingsSection>
 
-              <div style={{ order: platformSettingsOrder.codebuddy }}>
+              <PlatformSettingsSection platformId={'codebuddy'} order={platformSettingsOrder.codebuddy}>
                 <div className="group-title">{t('settings.general.codebuddySettingsTitle', 'CodeBuddy 设置')}</div>
                 <div className="settings-group">
+                  <div className="settings-row"><LaunchPathSettingsButton app="codebuddy_cli" /></div>
               <div className="settings-row">
                 <div className="row-label">
                   <div className="row-title">{t('settings.general.codebuddyAutoRefresh', 'CodeBuddy 自动刷新配额')}</div>
@@ -2232,33 +2189,12 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         <span className="settings-input-unit">{t('settings.general.minutes')}</span>
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
-                        style={{ minWidth: '120px', width: 'auto' }}
+                      <SettingsRefreshPresetDropdown
                         value={codebuddyAutoRefresh}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setCodebuddyAutoRefreshCustomMode(true);
-                            setCodebuddyAutoRefresh(codebuddyAutoRefresh !== '-1' ? codebuddyAutoRefresh : '1');
-                            return;
-                          }
-                          setCodebuddyAutoRefreshCustomMode(false);
-                          setCodebuddyAutoRefresh(val);
-                        }}
-                      >
-                        {!codebuddyAutoRefreshIsPreset && (
-                          <option value={codebuddyAutoRefresh}>
-                            {codebuddyAutoRefresh} {t('settings.general.minutes')}
-                          </option>
-                        )}
-                        <option value="-1">{t('settings.general.autoRefreshDisabled')}</option>
-                        <option value="2">2 {t('settings.general.minutes')}</option>
-                        <option value="5">5 {t('settings.general.minutes')}</option>
-                        <option value="10">10 {t('settings.general.minutes')}</option>
-                        <option value="15">15 {t('settings.general.minutes')}</option>
-                        <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={codebuddyAutoRefreshIsPreset}
+                        setValue={setCodebuddyAutoRefresh}
+                        setCustomMode={setCodebuddyAutoRefreshCustomMode}
+                      />
                     )}
                   </div>
                 </div>
@@ -2375,39 +2311,23 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         <span className="settings-input-unit">%</span>
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
+                      <SettingsThresholdPresetDropdown
                         value={codebuddyQuotaAlertThreshold}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setCodebuddyQuotaAlertThresholdCustomMode(true);
-                            setCodebuddyQuotaAlertThreshold(codebuddyQuotaAlertThreshold || '20');
-                            return;
-                          }
-                          setCodebuddyQuotaAlertThresholdCustomMode(false);
-                          setCodebuddyQuotaAlertThreshold(val);
-                        }}
-                      >
-                        {!codebuddyQuotaAlertThresholdIsPreset && (
-                          <option value={codebuddyQuotaAlertThreshold}>{codebuddyQuotaAlertThreshold}%</option>
-                        )}
-                        <option value="0">0%</option>
-                        <option value="20">20%</option>
-                        <option value="40">40%</option>
-                        <option value="60">60%</option>
-                        <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={codebuddyQuotaAlertThresholdIsPreset}
+                        setValue={setCodebuddyQuotaAlertThreshold}
+                        setCustomMode={setCodebuddyQuotaAlertThresholdCustomMode}
+                      />
                     )}
                   </div>
                 </div>
               )}
             </div>
-              </div>
+              </PlatformSettingsSection>
 
-              <div style={{ order: platformSettingsOrder.codebuddy_cn }}>
+              <PlatformSettingsSection platformId={'codebuddy_cn'} order={platformSettingsOrder.codebuddy_cn}>
                 <div className="group-title">{t('settings.general.codebuddyCnSettingsTitle', 'CodeBuddy CN 设置')}</div>
                 <div className="settings-group">
+                  <div className="settings-row"><LaunchPathSettingsButton app="codebuddy_cli" /></div>
                   <div className="settings-row">
                     <div className="row-label">
                       <div className="row-title">{t('settings.general.codebuddyCnAutoRefresh', 'CodeBuddy CN 自动刷新配额')}</div>
@@ -2444,33 +2364,12 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                             <span className="settings-input-unit">{t('settings.general.minutes')}</span>
                           </div>
                         ) : (
-                          <select
-                            className="settings-select"
-                            style={{ minWidth: '120px', width: 'auto' }}
+                          <SettingsRefreshPresetDropdown
                             value={codebuddyCnAutoRefresh}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              if (val === 'custom') {
-                                setCodebuddyCnAutoRefreshCustomMode(true);
-                                setCodebuddyCnAutoRefresh(codebuddyCnAutoRefresh !== '-1' ? codebuddyCnAutoRefresh : '1');
-                                return;
-                              }
-                              setCodebuddyCnAutoRefreshCustomMode(false);
-                              setCodebuddyCnAutoRefresh(val);
-                            }}
-                          >
-                            {!codebuddyCnAutoRefreshIsPreset && (
-                              <option value={codebuddyCnAutoRefresh}>
-                                {codebuddyCnAutoRefresh} {t('settings.general.minutes')}
-                              </option>
-                            )}
-                            <option value="-1">{t('settings.general.autoRefreshDisabled')}</option>
-                            <option value="2">2 {t('settings.general.minutes')}</option>
-                            <option value="5">5 {t('settings.general.minutes')}</option>
-                            <option value="10">10 {t('settings.general.minutes')}</option>
-                            <option value="15">15 {t('settings.general.minutes')}</option>
-                            <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                          </select>
+                            isPreset={codebuddyCnAutoRefreshIsPreset}
+                            setValue={setCodebuddyCnAutoRefresh}
+                            setCustomMode={setCodebuddyCnAutoRefreshCustomMode}
+                          />
                         )}
                       </div>
                     </div>
@@ -2572,37 +2471,20 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                             <span className="settings-input-unit">%</span>
                           </div>
                         ) : (
-                          <select
-                            className="settings-select"
+                          <SettingsThresholdPresetDropdown
                             value={codebuddyCnQuotaAlertThreshold}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              if (val === 'custom') {
-                                setCodebuddyCnQuotaAlertThresholdCustomMode(true);
-                                setCodebuddyCnQuotaAlertThreshold(codebuddyCnQuotaAlertThreshold || '20');
-                                return;
-                              }
-                              setCodebuddyCnQuotaAlertThresholdCustomMode(false);
-                              setCodebuddyCnQuotaAlertThreshold(val);
-                            }}
-                          >
-                            {!codebuddyCnQuotaAlertThresholdIsPreset && (
-                              <option value={codebuddyCnQuotaAlertThreshold}>{codebuddyCnQuotaAlertThreshold}%</option>
-                            )}
-                            <option value="0">0%</option>
-                            <option value="20">20%</option>
-                            <option value="40">40%</option>
-                            <option value="60">60%</option>
-                            <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                          </select>
+                            isPreset={codebuddyCnQuotaAlertThresholdIsPreset}
+                            setValue={setCodebuddyCnQuotaAlertThreshold}
+                            setCustomMode={setCodebuddyCnQuotaAlertThresholdCustomMode}
+                          />
                         )}
                       </div>
                     </div>
                   )}
                 </div>
-              </div>
+              </PlatformSettingsSection>
 
-              <div style={{ order: platformSettingsOrder.qoder }}>
+              <PlatformSettingsSection platformId={'qoder'} order={platformSettingsOrder.qoder}>
                 <div className="group-title">{t('quickSettings.qoder.title', 'Qoder 设置')}</div>
                 <div className="settings-group">
                   <div className="settings-row">
@@ -2641,33 +2523,12 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                             <span className="settings-input-unit">{t('settings.general.minutes')}</span>
                           </div>
                         ) : (
-                          <select
-                            className="settings-select"
-                            style={{ minWidth: '120px', width: 'auto' }}
+                          <SettingsRefreshPresetDropdown
                             value={qoderAutoRefresh}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              if (val === 'custom') {
-                                setQoderAutoRefreshCustomMode(true);
-                                setQoderAutoRefresh(qoderAutoRefresh !== '-1' ? qoderAutoRefresh : '1');
-                                return;
-                              }
-                              setQoderAutoRefreshCustomMode(false);
-                              setQoderAutoRefresh(val);
-                            }}
-                          >
-                            {!qoderAutoRefreshIsPreset && (
-                              <option value={qoderAutoRefresh}>
-                                {qoderAutoRefresh} {t('settings.general.minutes')}
-                              </option>
-                            )}
-                            <option value="-1">{t('settings.general.autoRefreshDisabled')}</option>
-                            <option value="2">2 {t('settings.general.minutes')}</option>
-                            <option value="5">5 {t('settings.general.minutes')}</option>
-                            <option value="10">10 {t('settings.general.minutes')}</option>
-                            <option value="15">15 {t('settings.general.minutes')}</option>
-                            <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                          </select>
+                            isPreset={qoderAutoRefreshIsPreset}
+                            setValue={setQoderAutoRefresh}
+                            setCustomMode={setQoderAutoRefreshCustomMode}
+                          />
                         )}
                       </div>
                     </div>
@@ -2763,37 +2624,20 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                             <span className="settings-input-unit">%</span>
                           </div>
                         ) : (
-                          <select
-                            className="settings-select"
+                          <SettingsThresholdPresetDropdown
                             value={qoderQuotaAlertThreshold}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              if (val === 'custom') {
-                                setQoderQuotaAlertThresholdCustomMode(true);
-                                setQoderQuotaAlertThreshold(qoderQuotaAlertThreshold || '20');
-                                return;
-                              }
-                              setQoderQuotaAlertThresholdCustomMode(false);
-                              setQoderQuotaAlertThreshold(val);
-                            }}
-                          >
-                            {!qoderQuotaAlertThresholdIsPreset && (
-                              <option value={qoderQuotaAlertThreshold}>{qoderQuotaAlertThreshold}%</option>
-                            )}
-                            <option value="0">0%</option>
-                            <option value="20">20%</option>
-                            <option value="40">40%</option>
-                            <option value="60">60%</option>
-                            <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                          </select>
+                            isPreset={qoderQuotaAlertThresholdIsPreset}
+                            setValue={setQoderQuotaAlertThreshold}
+                            setCustomMode={setQoderQuotaAlertThresholdCustomMode}
+                          />
                         )}
                       </div>
                     </div>
                   )}
                 </div>
-              </div>
+              </PlatformSettingsSection>
 
-              <div style={{ order: platformSettingsOrder.zcode }}>
+              <PlatformSettingsSection platformId={'zcode'} order={platformSettingsOrder.zcode}>
                 <div className="group-title">{t('quickSettings.zcode.title', 'ZCode 设置')}</div>
                 <div className="settings-group">
                   <div className="settings-row">
@@ -2832,33 +2676,12 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                             <span className="settings-input-unit">{t('settings.general.minutes')}</span>
                           </div>
                         ) : (
-                          <select
-                            className="settings-select"
-                            style={{ minWidth: '120px', width: 'auto' }}
+                          <SettingsRefreshPresetDropdown
                             value={zcodeAutoRefresh}
-                            onChange={(event) => {
-                              const value = event.target.value;
-                              if (value === 'custom') {
-                                setZcodeAutoRefreshCustomMode(true);
-                                setZcodeAutoRefresh(zcodeAutoRefresh !== '-1' ? zcodeAutoRefresh : '1');
-                                return;
-                              }
-                              setZcodeAutoRefreshCustomMode(false);
-                              setZcodeAutoRefresh(value);
-                            }}
-                          >
-                            {!zcodeAutoRefreshIsPreset && (
-                              <option value={zcodeAutoRefresh}>
-                                {zcodeAutoRefresh} {t('settings.general.minutes')}
-                              </option>
-                            )}
-                            <option value="-1">{t('settings.general.autoRefreshDisabled')}</option>
-                            <option value="2">2 {t('settings.general.minutes')}</option>
-                            <option value="5">5 {t('settings.general.minutes')}</option>
-                            <option value="10">10 {t('settings.general.minutes')}</option>
-                            <option value="15">15 {t('settings.general.minutes')}</option>
-                            <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                          </select>
+                            isPreset={zcodeAutoRefreshIsPreset}
+                            setValue={setZcodeAutoRefresh}
+                            setCustomMode={setZcodeAutoRefreshCustomMode}
+                          />
                         )}
                       </div>
                     </div>
@@ -2909,9 +2732,9 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                     </div>
                   </div>
                 </div>
-              </div>
+              </PlatformSettingsSection>
 
-              <div style={{ order: platformSettingsOrder.trae }}>
+              <PlatformSettingsSection platformId={'trae'} order={platformSettingsOrder.trae}>
                 <div className="group-title">{t('quickSettings.trae.title', 'Trae 设置')}</div>
                 <div className="settings-group">
                   <div className="settings-row">
@@ -2950,33 +2773,12 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                             <span className="settings-input-unit">{t('settings.general.minutes')}</span>
                           </div>
                         ) : (
-                          <select
-                            className="settings-select"
-                            style={{ minWidth: '120px', width: 'auto' }}
+                          <SettingsRefreshPresetDropdown
                             value={traeAutoRefresh}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              if (val === 'custom') {
-                                setTraeAutoRefreshCustomMode(true);
-                                setTraeAutoRefresh(traeAutoRefresh !== '-1' ? traeAutoRefresh : '1');
-                                return;
-                              }
-                              setTraeAutoRefreshCustomMode(false);
-                              setTraeAutoRefresh(val);
-                            }}
-                          >
-                            {!traeAutoRefreshIsPreset && (
-                              <option value={traeAutoRefresh}>
-                                {traeAutoRefresh} {t('settings.general.minutes')}
-                              </option>
-                            )}
-                            <option value="-1">{t('settings.general.autoRefreshDisabled')}</option>
-                            <option value="2">2 {t('settings.general.minutes')}</option>
-                            <option value="5">5 {t('settings.general.minutes')}</option>
-                            <option value="10">10 {t('settings.general.minutes')}</option>
-                            <option value="15">15 {t('settings.general.minutes')}</option>
-                            <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                          </select>
+                            isPreset={traeAutoRefreshIsPreset}
+                            setValue={setTraeAutoRefresh}
+                            setCustomMode={setTraeAutoRefreshCustomMode}
+                          />
                         )}
                       </div>
                     </div>
@@ -3094,43 +2896,26 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                             <span className="settings-input-unit">%</span>
                           </div>
                         ) : (
-                          <select
-                            className="settings-select"
+                          <SettingsThresholdPresetDropdown
                             value={traeQuotaAlertThreshold}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              if (val === 'custom') {
-                                setTraeQuotaAlertThresholdCustomMode(true);
-                                setTraeQuotaAlertThreshold(traeQuotaAlertThreshold || '20');
-                                return;
-                              }
-                              setTraeQuotaAlertThresholdCustomMode(false);
-                              setTraeQuotaAlertThreshold(val);
-                            }}
-                          >
-                            {!traeQuotaAlertThresholdIsPreset && (
-                              <option value={traeQuotaAlertThreshold}>{traeQuotaAlertThreshold}%</option>
-                            )}
-                            <option value="0">0%</option>
-                            <option value="20">20%</option>
-                            <option value="40">40%</option>
-                            <option value="60">60%</option>
-                            <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                          </select>
+                            isPreset={traeQuotaAlertThresholdIsPreset}
+                            setValue={setTraeQuotaAlertThreshold}
+                            setCustomMode={setTraeQuotaAlertThresholdCustomMode}
+                          />
                         )}
                       </div>
                     </div>
                   )}
                 </div>
-              </div>
+              </PlatformSettingsSection>
 
               {renderTraeVariantSettingsGroup({
                 target: 'trae_solo',
                 order: platformSettingsOrder.trae_solo,
                 titleKey: 'quickSettings.traeSolo.title',
-                titleDefault: 'TRAE SOLO 设置',
+                titleDefault: 'TraeWork 设置',
                 appPathTitleKey: 'settings.general.traeSoloAppPath',
-                appPathTitleDefault: 'TRAE SOLO 启动路径',
+                appPathTitleDefault: 'TraeWork 启动路径',
                 autoRefresh: traeSoloAutoRefresh,
                 setAutoRefresh: setTraeSoloAutoRefresh,
                 autoRefreshCustomMode: traeSoloAutoRefreshCustomMode,
@@ -3170,9 +2955,9 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                 target: 'trae_solo_cn',
                 order: platformSettingsOrder.trae_solo_cn,
                 titleKey: 'quickSettings.traeSoloCn.title',
-                titleDefault: 'TRAE SOLO CN 设置',
+                titleDefault: 'TraeWork CN 设置',
                 appPathTitleKey: 'settings.general.traeSoloCnAppPath',
-                appPathTitleDefault: 'TRAE SOLO CN 启动路径',
+                appPathTitleDefault: 'TraeWork CN 启动路径',
                 autoRefresh: traeSoloCnAutoRefresh,
                 setAutoRefresh: setTraeSoloCnAutoRefresh,
                 autoRefreshCustomMode: traeSoloCnAutoRefreshCustomMode,
@@ -3187,9 +2972,10 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                 quotaAlertThresholdIsPreset: traeSoloCnQuotaAlertThresholdIsPreset,
               })}
 
-              <div style={{ order: platformSettingsOrder.workbuddy }}>
+              <PlatformSettingsSection platformId={'workbuddy'} order={platformSettingsOrder.workbuddy}>
                 <div className="group-title">{t('quickSettings.workbuddy.title', 'WorkBuddy 设置')}</div>
                 <div className="settings-group">
+                  <div className="settings-row"><LaunchPathSettingsButton app="workbuddy_ai" /></div>
                   <div className="settings-row">
                     <div className="row-label">
                       <div className="row-title">{t('settings.general.workbuddyAutoRefresh', 'WorkBuddy 自动刷新配额')}</div>
@@ -3226,33 +3012,12 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                             <span className="settings-input-unit">{t('settings.general.minutes')}</span>
                           </div>
                         ) : (
-                          <select
-                            className="settings-select"
-                            style={{ minWidth: '120px', width: 'auto' }}
+                          <SettingsRefreshPresetDropdown
                             value={workbuddyAutoRefresh}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              if (val === 'custom') {
-                                setWorkbuddyAutoRefreshCustomMode(true);
-                                setWorkbuddyAutoRefresh(workbuddyAutoRefresh !== '-1' ? workbuddyAutoRefresh : '1');
-                                return;
-                              }
-                              setWorkbuddyAutoRefreshCustomMode(false);
-                              setWorkbuddyAutoRefresh(val);
-                            }}
-                          >
-                            {!workbuddyAutoRefreshIsPreset && (
-                              <option value={workbuddyAutoRefresh}>
-                                {workbuddyAutoRefresh} {t('settings.general.minutes')}
-                              </option>
-                            )}
-                            <option value="-1">{t('settings.general.autoRefreshDisabled')}</option>
-                            <option value="2">2 {t('settings.general.minutes')}</option>
-                            <option value="5">5 {t('settings.general.minutes')}</option>
-                            <option value="10">10 {t('settings.general.minutes')}</option>
-                            <option value="15">15 {t('settings.general.minutes')}</option>
-                            <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                          </select>
+                            isPreset={workbuddyAutoRefreshIsPreset}
+                            setValue={setWorkbuddyAutoRefresh}
+                            setCustomMode={setWorkbuddyAutoRefreshCustomMode}
+                          />
                         )}
                       </div>
                     </div>
@@ -3286,7 +3051,7 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
 
                   <div className="settings-row">
                     <div className="row-label">
-                      <div className="row-title">{t('settings.general.workbuddyAppPath', 'WorkBuddy 启动路径')}</div>
+                      <div className="row-title">{t('settings.general.workbuddyAppPath')}</div>
                       <div className="row-desc">{t('settings.general.workbuddyAppPathDesc', '留空则使用默认路径')}</div>
                     </div>
                     <div className="row-control row-control--grow">
@@ -3371,37 +3136,173 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                             <span className="settings-input-unit">%</span>
                           </div>
                         ) : (
-                          <select
-                            className="settings-select"
+                          <SettingsThresholdPresetDropdown
                             value={workbuddyQuotaAlertThreshold}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              if (val === 'custom') {
-                                setWorkbuddyQuotaAlertThresholdCustomMode(true);
-                                setWorkbuddyQuotaAlertThreshold(workbuddyQuotaAlertThreshold || '20');
-                                return;
-                              }
-                              setWorkbuddyQuotaAlertThresholdCustomMode(false);
-                              setWorkbuddyQuotaAlertThreshold(val);
-                            }}
-                          >
-                            {!workbuddyQuotaAlertThresholdIsPreset && (
-                              <option value={workbuddyQuotaAlertThreshold}>{workbuddyQuotaAlertThreshold}%</option>
-                            )}
-                            <option value="0">0%</option>
-                            <option value="20">20%</option>
-                            <option value="40">40%</option>
-                            <option value="60">60%</option>
-                            <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                          </select>
+                            isPreset={workbuddyQuotaAlertThresholdIsPreset}
+                            setValue={setWorkbuddyQuotaAlertThreshold}
+                            setCustomMode={setWorkbuddyQuotaAlertThresholdCustomMode}
+                          />
                         )}
                       </div>
                     </div>
                   )}
                 </div>
-              </div>
+              </PlatformSettingsSection>
 
-              <div style={{ order: platformSettingsOrder.zed }}>
+              <PlatformSettingsSection platformId={'minimaxcode'} order={platformSettingsOrder.minimaxcode}>
+                <div className="group-title">{t('quickSettings.minimaxCode.title', 'MiniMax Code 设置')}</div>
+                <div className="settings-group">
+                  <div className="settings-row">
+                    <div className="row-label">
+                      <div className="row-title">{t('settings.general.minimaxCodeAutoRefresh', 'MiniMax Code 自动刷新配额')}</div>
+                      <div className="row-desc">{t('settings.general.minimaxCodeAutoRefreshDesc', '后台自动更新频率')}</div>
+                    </div>
+                    <div className="row-control">
+                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                        {minimaxCodeAutoRefreshCustomMode ? (
+                          <div className="settings-inline-input" style={{ minWidth: '120px', width: 'auto' }}>
+                            <input
+                              type="number"
+                              min={1}
+                              max={999}
+                              className="settings-select settings-select--input-mode settings-select--with-unit"
+                              value={minimaxCodeAutoRefresh}
+                              placeholder={t('quickSettings.inputMinutes', '输入分钟数')}
+                              onChange={(e) => setMinimaxCodeAutoRefresh(sanitizeNumberInput(e.target.value))}
+                              onBlur={() => {
+                                const normalized = normalizeNumberInput(minimaxCodeAutoRefresh, 1, 999);
+                                if (REFRESH_PRESET_VALUES.includes(normalized)) {
+                                  setMinimaxCodeAutoRefreshCustomMode(false);
+                                }
+                                setMinimaxCodeAutoRefresh(normalized);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  const normalized = normalizeNumberInput(minimaxCodeAutoRefresh, 1, 999);
+                                  setMinimaxCodeAutoRefreshCustomMode(false);
+                                  setMinimaxCodeAutoRefresh(normalized);
+                                }
+                              }}
+                            />
+                            <span className="settings-input-unit">{t('settings.general.minutes')}</span>
+                          </div>
+                        ) : (
+                          <SettingsRefreshPresetDropdown
+                            value={minimaxCodeAutoRefresh}
+                            isPreset={minimaxCodeAutoRefreshIsPreset}
+                            setValue={setMinimaxCodeAutoRefresh}
+                            setCustomMode={setMinimaxCodeAutoRefreshCustomMode}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {renderCurrentAccountRefreshRow('minimaxcode')}
+                  {renderAccountLevelRefreshConfig('minimaxcode')}
+
+                  <div className="settings-row">
+                    <div className="row-label">
+                      <div className="row-title">{t('settings.general.minimaxCodeAppPath', 'MiniMax Code 启动路径')}</div>
+                      <div className="row-desc">{t('settings.general.minimaxCodeAppPathDesc', '留空则使用默认路径')}</div>
+                    </div>
+                    <div className="row-control row-control--grow">
+                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flex: 1 }}>
+                        <input
+                          type="text"
+                          className="settings-input settings-input--path"
+                          value={minimaxCodeAppPath}
+                          placeholder={t('settings.general.minimaxCodeAppPathPlaceholder', '默认路径')}
+                          onChange={(e) => setMinimaxCodeAppPath(e.target.value)}
+                        />
+                        <button
+                          className="btn btn-secondary"
+                          onClick={() => handlePickAppPath('minimaxcode')}
+                          disabled={isAppPathResetDetecting('minimaxcode')}
+                        >
+                          {t('settings.general.minimaxCodePathSelect', '选择')}
+                        </button>
+                        <button
+                          className="btn btn-secondary"
+                          onClick={() => handleResetAppPath('minimaxcode')}
+                          disabled={isAppPathResetDetecting('minimaxcode')}
+                        >
+                          <RefreshCw size={16} className={isAppPathResetDetecting('minimaxcode') ? 'spin' : undefined} />
+                          {isAppPathResetDetecting('minimaxcode')
+                            ? t('common.loading', '加载中...')
+                            : getResetLabelByTarget('minimaxcode')}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="row-label">
+                      <div className="row-title">{t('quickSettings.quotaAlert.enable', '超额预警')}</div>
+                      <div className="row-desc">{t('quickSettings.quotaAlert.hint', '当当前账号任意模型配额低于阈值时，发送原生通知并在页面提示快捷切号。')}</div>
+                    </div>
+                    <div className="row-control">
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={minimaxCodeQuotaAlertEnabled}
+                          onChange={(e) => setMinimaxCodeQuotaAlertEnabled(e.target.checked)}
+                        />
+                        <span className="slider"></span>
+                      </label>
+                    </div>
+                  </div>
+                  {minimaxCodeQuotaAlertEnabled && (
+                    <div className="settings-row" style={{ animation: 'fadeUp 0.3s ease both' }}>
+                      <div className="row-label">
+                        <div className="row-title">{t('quickSettings.quotaAlert.threshold', '预警阈值')}</div>
+                        <div className="row-desc">{t('quickSettings.quotaAlert.thresholdDesc', '任意模型配额低于此百分比时触发预警')}</div>
+                      </div>
+                      <div className="row-control">
+                        {minimaxCodeQuotaAlertThresholdCustomMode ? (
+                          <div className="settings-inline-input">
+                            <input
+                              type="number"
+                              min={0}
+                              max={100}
+                              className="settings-select settings-select--input-mode settings-select--with-unit"
+                              value={minimaxCodeQuotaAlertThreshold}
+                              placeholder={t('quickSettings.inputPercent', '输入百分比')}
+                              onChange={(e) => setMinimaxCodeQuotaAlertThreshold(sanitizeNumberInput(e.target.value))}
+                              onBlur={() => {
+                                const normalized = normalizeNumberInput(minimaxCodeQuotaAlertThreshold, 0, 100);
+                                if (THRESHOLD_PRESET_VALUES.includes(normalized)) {
+                                  setMinimaxCodeQuotaAlertThresholdCustomMode(false);
+                                }
+                                setMinimaxCodeQuotaAlertThreshold(normalized);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  const normalized = normalizeNumberInput(minimaxCodeQuotaAlertThreshold, 0, 100);
+                                  setMinimaxCodeQuotaAlertThresholdCustomMode(false);
+                                  setMinimaxCodeQuotaAlertThreshold(normalized);
+                                }
+                              }}
+                            />
+                            <span className="settings-input-unit">%</span>
+                          </div>
+                        ) : (
+                          <SettingsThresholdPresetDropdown
+                            value={minimaxCodeQuotaAlertThreshold}
+                            isPreset={minimaxCodeQuotaAlertThresholdIsPreset}
+                            setValue={setMinimaxCodeQuotaAlertThreshold}
+                            setCustomMode={setMinimaxCodeQuotaAlertThresholdCustomMode}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </PlatformSettingsSection>
+
+              <PlatformSettingsSection platformId={'zed'} order={platformSettingsOrder.zed}>
                 <div className="group-title">{t('quickSettings.zed.title', 'Zed 设置')}</div>
                 <div className="settings-group">
                   <div className="settings-row">
@@ -3438,33 +3339,12 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                             <span className="settings-input-unit">{t('settings.general.minutes')}</span>
                           </div>
                         ) : (
-                          <select
-                            className="settings-select"
-                            style={{ minWidth: '120px', width: 'auto' }}
+                          <SettingsRefreshPresetDropdown
                             value={zedAutoRefresh}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              if (val === 'custom') {
-                                setZedAutoRefreshCustomMode(true);
-                                setZedAutoRefresh(zedAutoRefresh !== '-1' ? zedAutoRefresh : '1');
-                                return;
-                              }
-                              setZedAutoRefreshCustomMode(false);
-                              setZedAutoRefresh(val);
-                            }}
-                          >
-                            {!zedAutoRefreshIsPreset && (
-                              <option value={zedAutoRefresh}>
-                                {zedAutoRefresh} {t('settings.general.minutes')}
-                              </option>
-                            )}
-                            <option value="-1">{t('settings.general.autoRefreshDisabled')}</option>
-                            <option value="2">2 {t('settings.general.minutes')}</option>
-                            <option value="5">5 {t('settings.general.minutes')}</option>
-                            <option value="10">10 {t('settings.general.minutes')}</option>
-                            <option value="15">15 {t('settings.general.minutes')}</option>
-                            <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                          </select>
+                            isPreset={zedAutoRefreshIsPreset}
+                            setValue={setZedAutoRefresh}
+                            setCustomMode={setZedAutoRefreshCustomMode}
+                          />
                         )}
                       </div>
                     </div>
@@ -3558,37 +3438,20 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                             <span className="settings-input-unit">%</span>
                           </div>
                         ) : (
-                          <select
-                            className="settings-select"
+                          <SettingsThresholdPresetDropdown
                             value={zedQuotaAlertThreshold}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              if (val === 'custom') {
-                                setZedQuotaAlertThresholdCustomMode(true);
-                                setZedQuotaAlertThreshold(zedQuotaAlertThreshold || '20');
-                                return;
-                              }
-                              setZedQuotaAlertThresholdCustomMode(false);
-                              setZedQuotaAlertThreshold(val);
-                            }}
-                          >
-                            {!zedQuotaAlertThresholdIsPreset && (
-                              <option value={zedQuotaAlertThreshold}>{zedQuotaAlertThreshold}%</option>
-                            )}
-                            <option value="0">0%</option>
-                            <option value="20">20%</option>
-                            <option value="40">40%</option>
-                            <option value="60">60%</option>
-                            <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                          </select>
+                            isPreset={zedQuotaAlertThresholdIsPreset}
+                            setValue={setZedQuotaAlertThreshold}
+                            setCustomMode={setZedQuotaAlertThresholdCustomMode}
+                          />
                         )}
                       </div>
                     </div>
                   )}
                 </div>
-              </div>
+              </PlatformSettingsSection>
 
-              <div style={{ order: platformSettingsOrder.cursor }}>
+              <PlatformSettingsSection platformId={'cursor'} order={platformSettingsOrder.cursor}>
                 <div className="group-title">{t('quickSettings.cursor.title', 'Cursor 设置')}</div>
                 <div className="settings-group">
               <div className="settings-row">
@@ -3625,33 +3488,12 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         <span className="settings-input-unit">{t('settings.general.minutes')}</span>
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
-                        style={{ minWidth: '120px', width: 'auto' }}
+                      <SettingsRefreshPresetDropdown
                         value={cursorAutoRefresh}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setCursorAutoRefreshCustomMode(true);
-                            setCursorAutoRefresh(cursorAutoRefresh !== '-1' ? cursorAutoRefresh : '1');
-                            return;
-                          }
-                          setCursorAutoRefreshCustomMode(false);
-                          setCursorAutoRefresh(val);
-                        }}
-                      >
-                        {!cursorAutoRefreshIsPreset && (
-                          <option value={cursorAutoRefresh}>
-                            {cursorAutoRefresh} {t('settings.general.minutes')}
-                          </option>
-                        )}
-                        <option value="-1">{t('settings.general.autoRefreshDisabled')}</option>
-                        <option value="2">2 {t('settings.general.minutes')}</option>
-                        <option value="5">5 {t('settings.general.minutes')}</option>
-                        <option value="10">10 {t('settings.general.minutes')}</option>
-                        <option value="15">15 {t('settings.general.minutes')}</option>
-                        <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={cursorAutoRefreshIsPreset}
+                        setValue={setCursorAutoRefresh}
+                        setCustomMode={setCursorAutoRefreshCustomMode}
+                      />
                     )}
                   </div>
                 </div>
@@ -3745,36 +3587,19 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                         <span className="settings-input-unit">%</span>
                       </div>
                     ) : (
-                      <select
-                        className="settings-select"
+                      <SettingsThresholdPresetDropdown
                         value={cursorQuotaAlertThreshold}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'custom') {
-                            setCursorQuotaAlertThresholdCustomMode(true);
-                            setCursorQuotaAlertThreshold(cursorQuotaAlertThreshold || '20');
-                            return;
-                          }
-                          setCursorQuotaAlertThresholdCustomMode(false);
-                          setCursorQuotaAlertThreshold(val);
-                        }}
-                      >
-                        {!cursorQuotaAlertThresholdIsPreset && (
-                          <option value={cursorQuotaAlertThreshold}>{cursorQuotaAlertThreshold}%</option>
-                        )}
-                        <option value="0">0%</option>
-                        <option value="20">20%</option>
-                        <option value="40">40%</option>
-                        <option value="60">60%</option>
-                        <option value="custom">{t('settings.general.autoRefreshCustom')}</option>
-                      </select>
+                        isPreset={cursorQuotaAlertThresholdIsPreset}
+                        setValue={setCursorQuotaAlertThreshold}
+                        setCustomMode={setCursorQuotaAlertThresholdCustomMode}
+                      />
                     )}
                   </div>
                 </div>
               )}
             </div>
-              </div>
-<div style={{ order: platformSettingsOrder.grok }}>
+              </PlatformSettingsSection>
+<PlatformSettingsSection platformId={'grok'} order={platformSettingsOrder.grok}>
                 <div className="group-title">{t('quickSettings.grok.title', 'Grok CLI 设置')}</div>
                 <div className="settings-group">
                   <div className="settings-row">
@@ -3968,7 +3793,7 @@ export function SettingsGeneralPanel(props: SettingsPageViewProps) {
                     </div>
                   )}
                 </div>
-              </div>
+              </PlatformSettingsSection>
             </div>
 
           </fieldset>

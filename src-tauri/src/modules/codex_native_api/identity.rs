@@ -3,7 +3,10 @@
 //! Public methods perform SQLite/history work and must run on a blocking worker.
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -22,6 +25,11 @@ mod identity_handoff;
 pub(crate) use identity_handoff::begin_handoff;
 #[path = "identity_automatic_history.rs"]
 mod automatic_history;
+#[path = "identity_key_continuity.rs"]
+mod key_continuity;
+#[path = "identity_partial_history.rs"]
+mod partial_history;
+pub(crate) use partial_history::PartialHistory;
 #[cfg(test)]
 #[path = "identity_opaque_replay_tests.rs"]
 mod opaque_replay_tests;
@@ -38,6 +46,8 @@ const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 pub struct IdentityStore {
     connection: Mutex<Connection>,
     path: PathBuf,
+    session_identity_mapping_enabled: AtomicBool,
+    shared_continuation_references: AtomicBool,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +60,11 @@ pub struct RequestIdentity {
     /// Hard ownership of an upstream resource required by an incremental request.
     pub state_account_id: Option<String>,
     caller: String,
+    session_identity_mapping_enabled: bool,
+    pub(super) generated_session: bool,
+    prompt_cache_session: Option<String>,
+    /// Ordinary forwarding does not require proof that history can be replayed.
+    forwarding: bool,
     turn_id: Option<String>,
     opaque: Vec<OpaqueRef>,
     canonical_metadata: Option<Value>,
@@ -65,9 +80,37 @@ pub struct RequestIdentity {
     unregistered_blobs: std::collections::HashSet<String>,
 }
 
+impl RequestIdentity {
+    pub(super) fn restrict_session_mapping(&mut self, allowed: bool) -> bool {
+        self.session_identity_mapping_enabled &= allowed;
+        self.session_identity_mapping_enabled
+    }
+
+    pub(super) fn use_prompt_cache_session(
+        &mut self,
+        headers: &HeaderMap,
+        body: &Value,
+    ) -> Result<(), ServiceError> {
+        if self.opaque.is_empty()
+            && self.parent_thread_id.is_none()
+            && self.turn_id.is_none()
+            && self.canonical_metadata.is_none()
+            && !headers.contains_key("session-id")
+            && !headers.contains_key("x-codex-window-id")
+        {
+            // The upstream cache partition can be shared by independent
+            // requests. Keep thread, history and routing identities separate.
+            self.prompt_cache_session = identity_value(body.get("prompt_cache_key"))?
+                .map(|key| super::compat_http::cache_digest(["responses-cache-session", &key]));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Binding {
     caller: String,
+    session_identity_mapping_enabled: bool,
     account_id: String,
     owner_id: String,
     session_id: Option<String>,
@@ -78,9 +121,28 @@ pub struct Binding {
     input_blobs: Vec<OpaqueRef>,
     generation: Option<rebuild::Generation>,
     pending_input: Option<Arc<automatic_history::Admission>>,
+    partial_content_seen: Arc<AtomicBool>,
 }
 
 impl Binding {
+    pub(super) fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    pub(super) fn repair_rejected_reasoning(&mut self, repair: &super::encrypted_reasoning::Repair) {
+        if let Some(input) = self.generation.as_mut().and_then(|generation|generation.input.as_mut()) {
+            repair.apply_items(input);
+        }
+    }
+    /// Steering has upstream-owned history. Preserve ownership references, but
+    /// never advertise a partial control payload as a complete replay checkpoint.
+    pub(super) fn steering_scope(&self) -> Self {
+        let mut binding = self.clone();
+        binding.generation = None;
+        binding.pending_input = None;
+        binding.input_blobs.clear();
+        binding
+    }
     /// A provider projection may omit incompatible opaque state. A successful
     /// request cannot establish ownership of bytes that were never sent.
     pub(crate) fn retain_transmitted_input_blobs(&mut self, body: &Value) {
@@ -335,10 +397,18 @@ impl IdentityStore {
                 account TEXT NOT NULL, owner TEXT NOT NULL, completed_at INTEGER NOT NULL);"
         ).map_err(|error| error.to_string())?;
         rebuild::initialize(&connection).map_err(|error| error.to_string())?;
+        partial_history::initialize(&connection).map_err(|error| error.to_string())?;
         Ok(Self {
             connection: Mutex::new(connection),
             path,
+            session_identity_mapping_enabled: AtomicBool::new(true),
+            shared_continuation_references: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_session_identity_mapping_enabled(&self, enabled: bool) {
+        self.session_identity_mapping_enabled
+            .store(enabled, Ordering::Release);
     }
 
     pub fn inspect(
@@ -347,7 +417,7 @@ impl IdentityStore {
         headers: &HeaderMap,
         body: &Value,
     ) -> Result<RequestIdentity, ServiceError> {
-        self.inspect_mode(caller, headers, body, false)
+        self.inspect_mode(caller, headers, body, false, false)
     }
 
     pub(crate) fn inspect_for_rebuild(
@@ -356,7 +426,17 @@ impl IdentityStore {
         headers: &HeaderMap,
         body: &Value,
     ) -> Result<RequestIdentity, ServiceError> {
-        self.inspect_mode(caller, headers, body, true)
+        self.inspect_mode(caller, headers, body, true, false)
+    }
+
+    pub(crate) fn inspect_for_forwarding(
+        &self,
+        caller: &str,
+        headers: &HeaderMap,
+        body: &Value,
+        allow_rebuild: bool,
+    ) -> Result<RequestIdentity, ServiceError> {
+        self.inspect_mode(caller, headers, body, allow_rebuild, true)
     }
 
     fn checkpoint_reader(&self) -> Result<Connection, ServiceError> {
@@ -375,10 +455,15 @@ impl IdentityStore {
         headers: &HeaderMap,
         body: &Value,
         portable_requested: bool,
+        forwarding: bool,
     ) -> Result<RequestIdentity, ServiceError> {
+        // Keep this request's wire policy stable while configuration changes.
+        let session_identity_mapping_enabled =
+            self.session_identity_mapping_enabled.load(Ordering::Acquire);
         if checked_identity(caller)?.is_none() {
             return Err(invalid("A caller identity is required"));
         }
+        self.adopt_client_continuation(caller, headers, body)?;
         let canonical_value = canonical_metadata(headers, body)?;
         let canonical = canonical_value.as_ref();
         let flat = body.get("client_metadata");
@@ -388,6 +473,11 @@ impl IdentityStore {
             headers,
             "session-id",
         )?;
+        if session_id.is_none() {
+            // Legacy clients such as Pi use the underscore spelling. Resolve it
+            // before generating a root, preserving the existing validation order.
+            session_id = header_identity(headers, "session_id")?;
+        }
         let mut thread_id = primary_identity(
             canonical.and_then(|v| v.get("thread_id")),
             flat.and_then(|v| v.get("thread_id")),
@@ -428,19 +518,22 @@ impl IdentityStore {
                     thread_id.as_deref(),
                     turn_id.as_deref(),
                 )?;
-                // Official clients can retry a missing checkpoint with full
-                // input. This never authorizes replaying unknown ciphertext.
-                return Err(ServiceError::new(
-                    409,
-                    "previous_response_not_found",
-                    "Previous response is unavailable; resend the full conversation input",
-                ));
+                // Ordinary native Responses/WS requests can refer to history
+                // held by their upstream. Local HTTP expansion still requires
+                // its own checkpoint and requests full input when unavailable.
+                if !forwarding {
+                    return Err(ServiceError::new(
+                        409,
+                        "previous_response_not_found",
+                        "Previous response is unavailable; resend the full conversation input",
+                    ));
+                }
             }
             let (previous_session, previous_thread) = restored.unwrap_or_default();
             if session_id.is_none() || thread_id.is_none() {
                 session_id = session_id.or(previous_session);
                 thread_id = thread_id.or(previous_thread);
-                if session_id.is_none() && thread_id.is_none() {
+                if !forwarding && session_id.is_none() && thread_id.is_none() {
                     return Err(unknown_state());
                 }
             }
@@ -457,12 +550,20 @@ impl IdentityStore {
         {
             opaque.push(digest("parent_response", &value));
         }
-        // Generic Responses clients need not expose Codex metadata. A new stateless
-        // request gets its own root; a child without a session uses its own thread,
-        // never the parent or cache routing alias as a guessed root.
+        // Claude compatibility validates a client session and agent before
+        // setting its internal scope. Use it only when no native identity or
+        // response reference supplied a root. Stateless requests remain unique.
+        let generated_session = session_id.is_none()
+            && thread_id.is_none()
+            && !headers.contains_key(super::compat_http::CLAUDE_CACHE_SCOPE);
         match (&session_id, &thread_id) {
             (None, None) => {
-                let root = uuid::Uuid::now_v7().to_string();
+                let root = headers
+                    .get(super::compat_http::CLAUDE_CACHE_SCOPE)
+                    .and_then(|scope| scope.to_str().ok())
+                    .filter(|_| opaque.is_empty() && parent_thread_id.is_none())
+                    .map(|scope| super::compat_http::cache_digest(["claude-session", caller, scope]))
+                    .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
                 session_id = Some(root.clone());
                 thread_id = Some(root);
             }
@@ -510,18 +611,26 @@ impl IdentityStore {
         let mut unregistered_blobs = std::collections::HashSet::new();
         // Server references determine continuation ownership. Body blobs retain
         // their observed provenance, but may be replayed as complete payloads.
+        let mut server_refs = Vec::new();
         for reference in opaque.iter().filter(|reference| {
             reference.kind != "encrypted"
                 && reference.kind != "parent_response"
                 && reference.kind != "turn_state"
         }) {
-            let (account, owner) = validate_opaque(
+            let found = automatic_history::lookup(
                 &connection,
                 caller,
                 reference,
                 thread_id.as_deref(),
                 turn_id.as_deref(),
             )?;
+            let Some((account, owner)) = found else {
+                if forwarding {
+                    continue;
+                }
+                return Err(unknown_state());
+            };
+            server_refs.push(reference.clone());
             if expected_owner
                 .as_ref()
                 .is_some_and(|expected| expected != &owner)
@@ -535,15 +644,6 @@ impl IdentityStore {
             expected_owner = Some(owner);
             preferred_account_id = Some(account);
         }
-        let server_refs = opaque
-            .iter()
-            .filter(|reference| {
-                reference.kind != "encrypted"
-                    && reference.kind != "parent_response"
-                    && reference.kind != "turn_state"
-            })
-            .cloned()
-            .collect::<Vec<_>>();
         let mut generation = rebuild::reference_generation(&connection, caller, &server_refs)?;
         // Closing the switch stops new migrations, not a generation's already
         // accepted history. A successful replay grants no rights to other callers.
@@ -578,6 +678,9 @@ impl IdentityStore {
             let Some((account, owner)) = found else {
                 if automatic_input || (portable_requested && !server_refs.is_empty()) {
                     detached_turn_states.push(reference.clone());
+                    continue;
+                }
+                if forwarding {
                     continue;
                 }
                 return Err(if portable_requested {
@@ -626,6 +729,9 @@ impl IdentityStore {
                     detached_parent = true;
                     continue;
                 }
+                if forwarding {
+                    continue;
+                }
                 return Err(if portable_requested {
                     automatic_history::incomplete()
                 } else {
@@ -665,7 +771,7 @@ impl IdentityStore {
                 turn_id.as_deref(),
             )?;
             let Some((account, owner)) = found else {
-                if automatic_input {
+                if automatic_input || forwarding {
                     unregistered_blobs.insert(reference.digest.clone());
                     continue;
                 }
@@ -680,8 +786,8 @@ impl IdentityStore {
             } else {
                 false
             };
-            if portable_requested || accepted {
-                portable_body = true;
+            if portable_requested || accepted || forwarding {
+                portable_body |= portable_requested || accepted;
                 continue;
             }
             if expected_owner
@@ -698,7 +804,11 @@ impl IdentityStore {
             preferred_account_id = Some(account);
         }
         if !portable_body {
-            generation = rebuild::reference_generation(&connection, caller, &opaque)?;
+            generation = rebuild::reference_generation(
+                &connection,
+                caller,
+                if forwarding { &server_refs } else { &opaque },
+            )?;
         } else if preferred_account_id.is_none() {
             if let Some((account, _, accepted_generation)) = accepted_scope {
                 preferred_account_id = Some(account);
@@ -715,6 +825,10 @@ impl IdentityStore {
             preferred_account_id,
             state_account_id,
             caller: caller.to_owned(),
+            session_identity_mapping_enabled,
+            generated_session,
+            prompt_cache_session: None,
+            forwarding,
             turn_id,
             opaque,
             canonical_metadata: canonical_value,
@@ -731,6 +845,57 @@ impl IdentityStore {
         })
     }
 
+    /// A fallback marker describes authorization, not a change of owner. Reuse
+    /// existing opaque state only when this caller's evidence proves that the
+    /// selected credential already owns it. This performs no publication.
+    pub(crate) fn same_upstream_owner(
+        &self,
+        context: &RequestIdentity,
+        account_id: &str,
+        owner_id: &str,
+    ) -> Result<bool, ServiceError> {
+        if context.state_account_id.as_deref() != Some(account_id)
+            || !context.unregistered_blobs.is_empty()
+        {
+            return Ok(false);
+        }
+        let reader = self.checkpoint_reader()?;
+        let connection = reader.unchecked_transaction().map_err(storage)?;
+        let scope = rebuild::accepted_scope(
+            &connection, &context.caller, context.thread_id.as_deref(),
+            Some(account_id), context.generation.as_deref(),
+        )?;
+        let accepted_here = scope.as_ref().is_some_and(|(account, owner, _)| {
+            account == account_id && owner == owner_id
+        });
+        let mut proven = accepted_here;
+        for reference in &context.opaque {
+            if automatic_history::detached(context, reference) {
+                continue;
+            }
+            let Some((account, owner)) = automatic_history::lookup(
+                &connection, &context.caller, reference,
+                context.thread_id.as_deref(), context.turn_id.as_deref(),
+            )? else {
+                return Ok(false);
+            };
+            if account == account_id && owner == owner_id {
+                proven = true;
+                continue;
+            }
+            if accepted_here && reference.kind == "encrypted"
+                && rebuild::blob_accepted(
+                    &connection, &context.caller, context.thread_id.as_deref(), reference,
+                    scope.as_ref().expect("accepted scope checked"),
+                )?
+            {
+                continue;
+            }
+            return Ok(false);
+        }
+        Ok(proven)
+    }
+
     pub fn rewrite(
         &self,
         context: &RequestIdentity,
@@ -742,6 +907,18 @@ impl IdentityStore {
         if checked_identity(account_id)?.is_none() || checked_identity(owner_id)?.is_none() {
             return Err(invalid("An upstream account and stable owner are required"));
         }
+        // The request and checkpoint input stay fixed throughout the transaction.
+        // Validate them once before taking the shared publication lock.
+        let complete_unregistered_history = context.portable_body
+            && !context.forwarding
+            && context.opaque.iter().any(|reference| {
+                automatic_history::is_unregistered(context, reference)
+            })
+            && (automatic_history::complete_input(headers, body)
+                || (context.rebuild_enabled
+                    && context.rebuild_input.as_ref().is_some_and(|input| {
+                        super::responses_custom_results::replayable(input)
+                    })));
         let mut connection = self.connection.lock().map_err(storage)?;
         let transaction = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -759,20 +936,20 @@ impl IdentityStore {
                 continue;
             }
             let Some((_, owner)) = found else {
-                if context.portable_body
+                // A missing local record is not an upstream rejection. The
+                // lookup above still enforces isolation from other callers.
+                if context.forwarding {
+                    continue;
+                }
+                if complete_unregistered_history
                     && automatic_history::is_unregistered(context, reference)
-                    && (automatic_history::complete_input(headers, body)
-                        || (context.rebuild_enabled
-                            && context.rebuild_input.as_ref().is_some_and(|input| {
-                                rebuild::replay_items(input) && rebuild::paired_tools(input)
-                            })))
                 {
                     continue;
                 }
                 return Err(automatic_history::incomplete());
             };
             if owner != owner_id
-                && !(context.portable_body && reference.kind == "encrypted")
+                && !((context.portable_body || context.forwarding) && reference.kind == "encrypted")
                 && !(context.detached_parent && reference.kind == "parent_response")
                 && !(reference.kind == "turn_state"
                     && context
@@ -790,7 +967,9 @@ impl IdentityStore {
         // Commit both mappings and affinity before publishing any transformed request.
         let mut new_headers = headers.clone();
         let mut new_body = body.clone();
-        supplement_identities(context, &mut new_headers, &mut new_body)?;
+        if context.session_identity_mapping_enabled {
+            supplement_identities(context, &mut new_headers, &mut new_body)?;
+        }
         if context.detached_parent {
             strip_parent_anchor(&mut new_headers, &mut new_body)?;
         }
@@ -799,13 +978,33 @@ impl IdentityStore {
         }
         let generation = rebuild::select_generation(&transaction, context, owner_id)?;
         let mapping_owner = rebuild::mapping_owner(owner_id, generation.as_ref());
-        rewrite_headers(
-            &transaction,
-            &context.caller,
-            &mapping_owner,
-            &mut new_headers,
-        )?;
-        rewrite_body(&transaction, &context.caller, &mapping_owner, &mut new_body)?;
+        if context.session_identity_mapping_enabled {
+            // An account retry can allocate a new history generation for each
+            // stateless request. Its cache identifiers are scoped to the caller
+            // and account owner, independent of that history generation.
+            let cache_owner = if context.prompt_cache_session.is_some() {
+                owner_id
+            } else {
+                &mapping_owner
+            };
+            rewrite_headers(
+                &transaction,
+                &context.caller,
+                &mapping_owner,
+                cache_owner,
+                &mut new_headers,
+            )?;
+            rewrite_body(
+                &transaction,
+                &context.caller,
+                &mapping_owner,
+                cache_owner,
+                &mut new_body,
+            )?;
+        }
+        // Passthrough retains related parent/window/cache references as well:
+        // mapping those independently would break the client's original IDs.
+        // Ownership validation, continuity and affinity remain active in both modes.
         let publish_affinity =
             rebuild::may_publish_affinity(&transaction, context, owner_id, generation.as_ref())?;
         for (kind, value) in [
@@ -832,6 +1031,7 @@ impl IdentityStore {
             .then(|| Arc::new(automatic_history::Admission::default()));
         Ok(Binding {
             caller: context.caller.clone(),
+            session_identity_mapping_enabled: context.session_identity_mapping_enabled,
             account_id: account_id.to_owned(),
             owner_id: owner_id.to_owned(),
             session_id: context.session_id.clone(),
@@ -847,6 +1047,7 @@ impl IdentityStore {
                 .collect(),
             generation,
             pending_input,
+            partial_content_seen: Default::default(),
         })
     }
 
@@ -869,8 +1070,21 @@ impl IdentityStore {
     }
 
     pub fn observe_event(&self, binding: &Binding, event: &Value) -> Result<(), ServiceError> {
+        self.observe_event_with_partial_history(binding, event, None)
+    }
+
+    pub(crate) fn observe_event_with_partial_history(
+        &self,
+        binding: &Binding,
+        event: &Value,
+        replay: Option<&Value>,
+    ) -> Result<(), ServiceError> {
+        binding.note_partial_content(event);
         rebuild::observe_output(binding, event)?;
         automatic_history::observe_output(binding, event)?;
+        if event["type"] == "response.incomplete" {
+            self.commit_partial_history(binding, event, replay)?;
+        }
         if matches!(
             event.get("type").and_then(Value::as_str),
             Some(
@@ -1084,8 +1298,15 @@ fn supplement_identities(
     // internal requests). Thread-Id and x-client-request-id are projections of
     // the logical thread, however, and must never retain stale header values.
     if header_identity(headers, "session-id")?.is_none() {
-        set_identity_header(headers, "session-id", context.session_id.as_deref())?;
+        set_identity_header(
+            headers,
+            "session-id",
+            context.prompt_cache_session.as_deref().or(context.session_id.as_deref()),
+        )?;
     }
+    // Forward only the canonical spelling through the caller/owner mapping;
+    // never leave the original alias alongside the isolated upstream identity.
+    headers.remove("session_id");
     for (name, value) in [
         ("thread-id", context.thread_id.as_deref()),
         ("x-client-request-id", context.thread_id.as_deref()),
@@ -1433,6 +1654,7 @@ fn rewrite_headers(
     transaction: &Transaction<'_>,
     caller: &str,
     owner: &str,
+    cache_owner: &str,
     headers: &mut HeaderMap,
 ) -> Result<(), ServiceError> {
     for name in [
@@ -1448,6 +1670,8 @@ fn rewrite_headers(
             let owner = if name == "x-codex-parent-thread-id" {
                 parent_owner = parent_mapping_owner(transaction, caller, owner, &original)?;
                 parent_owner.as_str()
+            } else if name == "session-id" {
+                cache_owner
             } else {
                 owner
             };
@@ -1483,9 +1707,10 @@ fn rewrite_body(
     transaction: &Transaction<'_>,
     caller: &str,
     owner: &str,
+    cache_owner: &str,
     body: &mut Value,
 ) -> Result<(), ServiceError> {
-    map_field(transaction, caller, owner, body, "prompt_cache_key", false)?;
+    map_field(transaction, caller, cache_owner, body, "prompt_cache_key", false)?;
     if let Some(metadata) = body.get_mut("client_metadata") {
         for key in [
             "session_id",
@@ -1549,3 +1774,7 @@ mod agent_communication_tests;
 #[cfg(test)]
 #[path = "identity_automatic_history_tests.rs"]
 mod automatic_history_tests;
+
+#[cfg(test)]
+#[path = "identity_mapping_switch_tests.rs"]
+mod mapping_switch_tests;

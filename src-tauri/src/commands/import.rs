@@ -8,8 +8,16 @@ pub async fn import_from_old_tools() -> Result<Vec<models::Account>, String> {
 }
 
 #[tauri::command]
-pub async fn import_from_local(app: AppHandle) -> Result<models::Account, String> {
-    let account = modules::import::import_from_local_logic().await?;
+pub async fn import_from_local(
+    app: AppHandle,
+    runtime_target: Option<String>,
+) -> Result<models::Account, String> {
+    use super::account::{normalize_antigravity_runtime_target, AntigravityRuntimeTarget};
+
+    let account = match normalize_antigravity_runtime_target(runtime_target.as_deref()) {
+        AntigravityRuntimeTarget::Legacy => modules::import::import_from_desktop_logic().await?,
+        AntigravityRuntimeTarget::Ide => modules::import::import_from_local_logic().await?,
+    };
     let _ = crate::modules::tray::update_tray_menu(&app);
     Ok(account)
 }
@@ -94,7 +102,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn pending_oauth_export_omits_refresh_token_and_preserves_notes() {
+    fn pending_oauth_export_omits_refresh_token_and_preserves_tags_and_notes() {
         let _lock = crate::modules::test_support::env_lock()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -119,6 +127,8 @@ mod tests {
             },
         )
         .expect("create pending account");
+        modules::account::update_account_tags(&account.id, vec!["work".to_string()])
+            .expect("save account tags");
         let runtime = tokio::runtime::Runtime::new().expect("create runtime");
         let raw = runtime
             .block_on(export_accounts(vec![account.id]))
@@ -128,6 +138,7 @@ mod tests {
 
         assert_eq!(exported["pending_oauth"], true);
         assert!(exported.get("refresh_token").is_none());
+        assert_eq!(exported["tags"], serde_json::json!(["work"]));
         assert_eq!(exported["notes"], "delivery note");
         assert_eq!(exported["account_password"], "password-1");
         assert_eq!(exported["two_factor_secret"], "JBSWY3DPEHPK3PXP");

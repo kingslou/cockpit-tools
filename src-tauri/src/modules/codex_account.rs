@@ -4,15 +4,20 @@
 include!("codex_account_provider.rs");
 include!("codex_account_model_vision.rs");
 include!("codex_account_grok_provider.rs");
+include!("codex_account_zcode_provider.rs");
 include!("codex_account_check.rs");
 include!("codex_account_model_retirement.rs");
 include!("codex_account_model_catalog.rs");
 include!("codex_account_context_management.rs");
+include!("codex_account_model_instructions.rs");
+include!("codex_account_subagent_defaults.rs");
 include!("codex_account_storage_locks.rs");
 include!("codex_account_token_refresh.rs");
 include!("codex_account_revoked_access.rs");
 include!("codex_account_index.rs");
+include!("codex_account_quota_sync.rs");
 include!("codex_account_lifecycle.rs");
+include!("codex_account_chatgpt_plan.rs");
 include!("codex_account_recycle_bin.rs");
 include!("codex_account_authority_sync.rs");
 include!("codex_account_windows_auth_store.rs");
@@ -25,6 +30,8 @@ mod tests {
     include!("codex_account_tests_auth_store.rs");
     include!("codex_account_tests_batch_import_pressure.rs");
     include!("codex_account_tests_identity_import_refresh.rs");
+    include!("codex_account_tests_reauth_email.rs");
+    include!("codex_account_tests_live_authority.rs");
     include!("codex_account_tests_auth_projection_identity.rs");
     include!("codex_account_tests_cli_daemon.rs");
     include!("codex_account_tests_local_import.rs");
@@ -38,10 +45,15 @@ mod tests {
     include!("codex_account_tests_model_vision.rs");
     include!("codex_account_tests_recycle_bin.rs");
     include!("codex_account_tests_revoked_access.rs");
+    include!("codex_account_tests_profile_check.rs");
     include!("../../../crates/cockpit-core/src/modules/codex_account_quota_window_tests.rs");
 }
 
 include!("codex_account_mutations_quota.rs");
+
+#[cfg(test)]
+#[path = "codex_account_remote_service_tests.rs"]
+mod remote_service_tests;
 
 #[cfg(test)]
 #[path = "codex_account_tests_quota_proxy_persistence.rs"]

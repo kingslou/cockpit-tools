@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 import { useEscCloseTopmost } from "../hooks/useEscClose";
 import {
@@ -32,13 +32,10 @@ import "./CodexOAuthBindingModal.css";
  */
 export function CodexOAuthBindingModal(props: CodexAccountsViewProps) {
   const {
-    clearFilterTypes,
-    clearTagFilter,
     closeOAuthBindingModal,
     closeOAuthBindingQuotaReserveEditor,
     codexAccountSortOptions,
     confirmOAuthBindingQuotaReserveEditor,
-    filterTypes,
     handleClearOAuthBinding,
     handleOAuthBindingQuotaReserveToggle,
     handleReauthorizeOAuthBinding,
@@ -52,6 +49,7 @@ export function CodexOAuthBindingModal(props: CodexAccountsViewProps) {
     oauthBindingError,
     oauthBindingErrorScrollKey,
     oauthBindingFilteredAccounts,
+    oauthBindingFilters,
     oauthBindingHasExistingBinding,
     oauthBindingHourlyReserveDraft,
     oauthBindingHourlyReserveInputRef,
@@ -71,29 +69,55 @@ export function CodexOAuthBindingModal(props: CodexAccountsViewProps) {
     openOAuthBindingQuotaReserveEditor,
     resolvePresentation,
     resolveSubscriptionPresentation,
-    searchQuery,
     selectedOAuthBindingAccount,
     setOauthBindingError,
+    setOauthBindingFilters,
     setOauthBindingHourlyReserveDraft,
     setOauthBindingQuotaReserveFieldErrors,
     setOauthBindingSelectedAccountId,
     setOauthBindingWeeklyReserveDraft,
-    setSearchQuery,
     setSortBy,
     setSortDirection,
     sortBy,
     sortDirection,
     t,
-    tagFilter,
-    toggleFilterTypeValue,
-    toggleTagFilterValue,
     validateOAuthBindingQuotaReserveField,
   } = props;
 
+  const { searchQuery, filterTypes, tagFilter } = oauthBindingFilters;
+  const toggleFilter = (field: "filterTypes" | "tagFilter", value: string) => {
+    setOauthBindingFilters((current) => ({
+      ...current,
+      [field]: current[field].includes(value)
+        ? current[field].filter((item) => item !== value)
+        : [...current[field], value],
+    }));
+  };
   const bindingDialogRef = useRef<HTMLDivElement>(null);
   const reserveDialogRef = useRef<HTMLDivElement>(null);
   const bindingOpen = Boolean(oauthBindingTargetActive);
   const reserveOpen = Boolean(oauthBindingQuotaReserveEditorOpen && isLocalAccessOAuthBinding);
+  const [marginDraft, setMarginDraft] = useState("3");
+  const [marginError, setMarginError] = useState<string | null>(null);
+  const marginInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!reserveOpen) return;
+    setMarginDraft(String(oauthBindingQuotaReserve?.safetyMarginPercent ?? 3));
+    setMarginError(null);
+  }, [reserveOpen, oauthBindingQuotaReserve?.safetyMarginPercent]);
+  const confirmReserve = () => {
+    setOauthBindingQuotaReserveFieldErrors({});
+    setMarginError(null);
+    const margin = Number(marginDraft);
+    if (!/^\d+$/.test(marginDraft) || !Number.isInteger(margin) || margin < 1 || margin > 20) {
+      setMarginError(t("codex.localAccess.oauthBinding.safetyMarginInvalid"));
+      marginInputRef.current?.scrollIntoView({ block: "nearest" });
+      marginInputRef.current?.focus();
+      return;
+    }
+    setMarginError(null);
+    confirmOAuthBindingQuotaReserveEditor({ safetyMarginPercent: margin });
+  };
   useModalFocusTrap(bindingDialogRef, bindingOpen, true, !reserveOpen);
   useModalFocusTrap(reserveDialogRef, reserveOpen);
   useEscCloseTopmost(bindingOpen && !reserveOpen && !oauthBindingSaving, closeOAuthBindingModal, bindingDialogRef);
@@ -280,9 +304,10 @@ export function CodexOAuthBindingModal(props: CodexAccountsViewProps) {
                               "搜索账号...",
                             )}
                             value={searchQuery}
-                            onChange={(event) =>
-                              setSearchQuery(event.target.value)
-                            }
+                            onChange={(event) => {
+                              const searchQuery = event.target.value;
+                              setOauthBindingFilters((current) => ({ ...current, searchQuery }));
+                            }}
                             disabled={oauthBindingSaving}
                           />
                         </div>
@@ -296,14 +321,14 @@ export function CodexOAuthBindingModal(props: CodexAccountsViewProps) {
                           clearLabel={t("accounts.clearFilter", "清空筛选")}
                           emptyLabel={t("common.none", "暂无")}
                           ariaLabel={t("common.shared.filterLabel", "筛选")}
-                          onToggleValue={toggleFilterTypeValue}
-                          onClear={clearFilterTypes}
+                          onToggleValue={(value) => toggleFilter("filterTypes", value)}
+                          onClear={() => setOauthBindingFilters((current) => ({ ...current, filterTypes: [] }))}
                         />
                         <AccountTagFilterDropdown
                           availableTags={oauthBindingAvailableTags}
                           selectedTags={tagFilter}
-                          onToggleTag={toggleTagFilterValue}
-                          onClear={clearTagFilter}
+                          onToggleTag={(value) => toggleFilter("tagFilter", value)}
+                          onClear={() => setOauthBindingFilters((current) => ({ ...current, tagFilter: [] }))}
                         />
                         <SingleSelectFilterDropdown
                           value={sortBy}
@@ -635,6 +660,20 @@ export function CodexOAuthBindingModal(props: CodexAccountsViewProps) {
                     )}
                   </label>
                 </div>
+                <div className="codex-oauth-binding-protection">
+                  <p className="section-desc">{t("codex.localAccess.oauthBinding.strictReserveDesc")}</p>
+                  <label className="codex-oauth-binding-quota-field">
+                    <span>{t("codex.localAccess.oauthBinding.safetyMargin")}</span>
+                    <div className="codex-oauth-binding-quota-input-wrap">
+                      <input ref={marginInputRef} type="text" inputMode="numeric" pattern="[0-9]*" maxLength={2}
+                        className={`codex-account-note-input${marginError ? " has-error" : ""}`}
+                        value={marginDraft} aria-invalid={Boolean(marginError)}
+                        onChange={(event) => { if (/^\d*$/.test(event.target.value)) { setMarginDraft(event.target.value); setMarginError(null); } }} />
+                      <span>{t("codex.localAccess.oauthBinding.safetyMarginUnit")}</span>
+                    </div>
+                    {marginError && <span className="codex-account-note-field-error">{marginError}</span>}
+                  </label>
+                </div>
                 <div className="api-key-edit-actions">
                   <button
                     type="button"
@@ -646,7 +685,7 @@ export function CodexOAuthBindingModal(props: CodexAccountsViewProps) {
                   <button
                     type="button"
                     className="btn btn-primary"
-                    onClick={confirmOAuthBindingQuotaReserveEditor}
+                    onClick={confirmReserve}
                   >
                     {t("common.confirm", "确认")}
                   </button>

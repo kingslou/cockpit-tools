@@ -2,19 +2,22 @@ import { resolveCodexAccountReferenceDisplayName } from "../../utils/codexAccoun
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { Activity, CheckCircle2, ChevronDown, Clock3, Copy, FileJson, Gauge, Info, RefreshCw, Route, X, XCircle } from 'lucide-react';
+import { Activity, CheckCircle2, ChevronDown, CircleAlert, Clock3, Copy, FileJson, Gauge, Info, RefreshCw, Route, X, XCircle } from 'lucide-react';
 import type { CodexLocalAccessRequestDetail, CodexLocalAccessUsageEvent } from '../../types/codexLocalAccess';
 import { getCodexLocalAccessRequestDetail } from '../../services/codexLocalAccessService';
-import { formatRequestDiagnosticError, formatRequestPayloadBody, hasRequestFirstResponse, requestDiagnosticPhaseKey, requestServiceTierPresentation, requestedServiceTierLabelKey } from '../../utils/codexRequestDiagnostics';
+import { formatRequestDiagnosticError, formatRequestPayloadBody, hasRequestFirstResponse, recordedServiceTierAdaptation, requestAuthorizationRouteKey, requestDiagnosticErrorSource, requestDiagnosticPhaseKey, requestedServiceTierLabelKey } from '../../utils/codexRequestDiagnostics';
 import { useEscCloseTopmost } from '../../hooks/useEscClose';
 import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
 import { useModalScrollLock } from '../../hooks/useModalScrollLock';
 import { ModalErrorMessage } from '../ModalErrorMessage';
 import { SingleSelectDropdown } from '../SingleSelectDropdown';
 import { CodexRequestTimeoutHint } from './CodexRequestTimeoutHint';
+import { CodexCapabilityFallbackTrace } from './CodexCapabilityFallbackTrace';
+import { CodexAuthorizationFallbackTrace } from './CodexAuthorizationFallbackTrace';
 import type { RequestTimeoutField } from '../../utils/codexRequestDiagnostics';
 import { CodexOutputSpeed } from './CodexOutputSpeed';
 import { CodexRequestIdentityHeaders } from './CodexRequestIdentityHeaders';
+import { formatTrafficBytes } from '../../utils/codexProxyTraffic';
 import './CodexRequestIdentityHeaders.css';
 import './CodexRequestDiagnostics.css';
 
@@ -69,9 +72,16 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
   };
   const payload = detail?.payloads[Number(selectedPayload)];
   const firstResponseMs = detail?.firstResponseMs ?? event.firstResponseMs;
-  const tiers = requestServiceTierPresentation(event);
-  const requestedTierKey = requestedServiceTierLabelKey(tiers.requested);
-  const requestedTierLabel = requestedTierKey ? t(requestedTierKey) : tiers.requested;
+  const requestSize = detail?.attempts.find((attempt) => attempt.requestSize)?.requestSize;
+  const upstreamSize = detail?.attempts.find((attempt) => attempt.upstreamRequestBytes != null);
+  const overloadRetry = detail?.attempts.filter((attempt) => attempt.overloadRetry).pop()?.overloadRetry;
+  const tierLabel = (tier: string) => {
+    const key = requestedServiceTierLabelKey(tier);
+    return key ? t(key) : tier;
+  };
+  const adaptation = recordedServiceTierAdaptation(event.serviceTierAdaptation);
+  const originalTier = adaptation?.requestedTier ?? event.requestedServiceTier?.trim() ?? '';
+  const requestedTierLabel = tierLabel(originalTier);
   return createPortal(<div className="modal-overlay codex-request-detail-overlay">
     <div className="modal codex-request-detail-modal" ref={dialog} role="dialog" aria-modal="true" aria-labelledby="codex-request-detail-title" tabIndex={-1}>
       <div className="modal-header">
@@ -87,16 +97,41 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
           <div className="codex-request-metric"><span><Clock3 size={14} aria-hidden="true" />{t('codex.requestDiagnostics.totalLatency')}</span><strong>{event.latencyMs} ms</strong></div>
           <div className="codex-request-metric"><span><Activity size={14} aria-hidden="true" />{t('codex.requestDiagnostics.firstResponse')}</span><strong>{hasRequestFirstResponse(firstResponseMs) ? `${firstResponseMs} ms` : '—'}</strong></div>
           <div className="codex-request-metric"><span><Gauge size={14} aria-hidden="true" />{t('common.outputSpeed.label')}</span><strong><CodexOutputSpeed event={event} t={t} hideLabel /></strong></div>
+          {event.inputTextCharacters != null && <div className="codex-request-metric" title={t('codex.apiService.logs.inputTextCharactersHint')}>
+            <span>{t('codex.apiService.logs.inputTextCharacters')}</span><strong>{event.inputTextCharacters.toLocaleString()}</strong>
+          </div>}
         </div>
         <p className="codex-request-diagnostics-hint codex-request-detail-explanation"><Info size={14} aria-hidden="true" /><span>{t('codex.requestDiagnostics.firstResponseHint')}</span></p>
+        {requestSize && <section className="codex-request-detail-section">
+          <h4>{t('codex.requestDiagnostics.requestSizeTitle')}</h4>
+          <div className="codex-request-detail-summary">
+            {([
+              ['requestBytes', requestSize.totalBytes], ['historyBytes', requestSize.inputBytes],
+              ['toolsBytes', requestSize.toolsBytes], ['instructionsBytes', requestSize.instructionsBytes],
+            ] as const).map(([key, bytes]) => <div className="codex-request-metric" key={key}><span>{t(`codex.requestDiagnostics.${key}`)}</span><strong>{formatTrafficBytes(bytes)}</strong></div>)}
+            {upstreamSize?.upstreamRequestBytes != null && <div className="codex-request-metric"><span>{t('codex.requestDiagnostics.upstreamPayload', { sequence: upstreamSize.sequence })}</span><strong>{formatTrafficBytes(upstreamSize.upstreamRequestBytes)}</strong></div>}
+            {overloadRetry && <>
+              <div className="codex-request-metric"><span>{t('codex.requestDiagnostics.overloadRetry')}</span><strong>{overloadRetry.retry}</strong></div>
+              <div className="codex-request-metric"><span>{t('codex.requestDiagnostics.overloadRecovery')}</span><strong>{overloadRetry.recoveryMs} ms</strong></div>
+            </>}
+          </div>
+          <p className="codex-request-diagnostics-hint">{t('codex.requestDiagnostics.requestSizeHint')}</p>
+        </section>}
+        <p className="codex-request-diagnostics-hint">{t('codex.requestDiagnostics.authorizationRoute')}: {t(requestAuthorizationRouteKey(event.accountId, event.authorizationRoute))}</p>
         <section className="codex-request-detail-section" aria-labelledby="codex-request-tier-title">
           <h4 id="codex-request-tier-title"><Gauge size={16} aria-hidden="true" />{t('codex.apiService.logs.serviceTier')}</h4>
-          <p>{t('codex.apiService.logs.requestedTier', { tier: requestedTierLabel || '—' })}</p>
-          <p>{t('codex.apiService.logs.responseTier', { tier: tiers.response || '—' })}</p>
-          <p className="codex-request-diagnostics-hint">{t('codex.apiService.logs.serviceTierHint')}</p>
-          {tiers.legacy && <><p>{t('codex.apiService.logs.legacyTier', { tier: tiers.legacy })}</p><p className="codex-request-diagnostics-hint">{t('codex.apiService.logs.legacyTierHint')}</p></>}
+          <p>{t(adaptation ? 'codex.apiService.logs.originalTier' : 'codex.apiService.logs.requestedTier', { tier: requestedTierLabel || '—' })}</p>
+          {adaptation && <><p>{t('codex.apiService.logs.sentTier', { tier: t('codex.speed.standard') })}</p>
+            <p className="codex-request-diagnostics-hint">{t('codex.apiService.logs.officialDefaultSpeed')}</p></>}
         </section>
         {detail?.failurePhase && <div className="codex-request-detail-failure"><span>{t('codex.requestDiagnostics.failurePhase')}</span><strong>{t(requestDiagnosticPhaseKey(detail.failurePhase))}</strong></div>}
+        {event.success === false && <section className="codex-request-detail-section codex-request-error-evidence" aria-labelledby="codex-request-error-title">
+          <h4 id="codex-request-error-title"><XCircle size={16} aria-hidden="true" />{t('codex.localAccess.requestLogFailed')}</h4>
+          <p>{t('codex.requestDiagnostics.errorSource')}: <strong>{t(`codex.requestDiagnostics.sources.${requestDiagnosticErrorSource(detail)}`)}</strong></p>
+          {event.errorCategory && <code>{event.errorCategory}</code>}
+          {event.errorMessage && <p>{event.errorMessage}</p>}
+          <p className="codex-request-diagnostics-hint">{t('codex.requestDiagnostics.toolExecutionHint')}</p>
+        </section>}
         <CodexRequestTimeoutHint event={event} onOpenSettings={onOpenTimeoutSettings} />
         {loading && <p className="codex-request-diagnostics-hint" role="status">{t('common.loading')}</p>}
         {!loading && !detail && !error && <p>{t('codex.requestDiagnostics.unavailable')}</p>}
@@ -115,13 +150,37 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
                       {t(attempt.success ? 'codex.localAccess.requestLogSuccess' : 'codex.localAccess.requestLogFailed')}
                     </span>
                   </div>
-                  <div className="codex-request-attempt-meta"><code>{attempt.modelId}</code><span className="codex-request-transport">{attempt.transport}</span>
-                    {attempt.status != null && <span>HTTP {attempt.status}</span>}
+                  {attempt.imageRequest && <div className="codex-request-attempt-meta">
+                    {attempt.imageRequest.requestedModel && <span>{t('codex.apiService.accountModelMappings.clientModel')} <code>{attempt.imageRequest.requestedModel}</code></span>}
+                    <span>{t('codex.localAccess.imageAccounts.upstreamModel')} <code>{attempt.imageRequest.upstreamModel}</code></span>
+                    {attempt.imageRequest.responsesModel && <span>{t('codex.localAccess.imageGenerationMainModel.label')} <code>{attempt.imageRequest.responsesModel}</code></span>}
+                    {attempt.imageRequest.upstreamStatus != null && attempt.imageRequest.upstreamStatus !== attempt.status &&
+                      <span>{t('codex.requestDiagnostics.phases.upstream_response')} HTTP {attempt.imageRequest.upstreamStatus}</span>}
+                  </div>}
+                  <div className="codex-request-attempt-meta">{!attempt.imageRequest && <code>{attempt.modelId}</code>}<span className="codex-request-transport">{attempt.transport}</span>
+                    <span>{t(requestAuthorizationRouteKey(attempt.accountId, attempt.authorizationRoute))}</span>
+                    {attempt.transport === 'preflight'
+                      ? <span>{t('codex.requestDiagnostics.authorizationFallback.localPreflight')}</span>
+                      : attempt.status != null && attempt.status >= 100 && attempt.status <= 599 && <span>HTTP {attempt.status}</span>}
                     <span className="codex-request-attempt-latency"><Clock3 size={12} aria-hidden="true" />{attempt.latencyMs} ms</span>
                   </div>
                   {attempt.startedAtMs > 0 && <time dateTime={new Date(attempt.startedAtMs).toISOString()}>{new Date(attempt.startedAtMs).toLocaleString()}</time>}
                   {attempt.failurePhase && <p className="codex-request-attempt-error">{t(requestDiagnosticPhaseKey(attempt.failurePhase))}</p>}
                   {attempt.errorMessage && <p className="codex-request-attempt-error">{attempt.errorMessage}</p>}
+                  {attempt.errorCategory && <p className="codex-request-diagnostics-hint"><code>{attempt.errorCategory}</code></p>}
+                  {attempt.upstreamRequestId && <p className="codex-request-diagnostics-hint">{t('codex.requestDiagnostics.upstreamRequestId')}: <code>{attempt.upstreamRequestId}</code></p>}
+                  {attempt.responseModel && <>
+                    <p className="codex-request-attempt-meta"><span>{t('codex.requestDiagnostics.responseModel')} <code>{attempt.responseModel}</code></span></p>
+                    {attempt.modelId && attempt.responseModel !== attempt.modelId && <p className="codex-request-diagnostics-hint">
+                      <CircleAlert size={13} aria-hidden="true" /> {t('codex.requestDiagnostics.responseModelDiffers')}
+                    </p>}
+                  </>}
+                  <CodexAuthorizationFallbackTrace trace={attempt.authorizationFallback} />
+                  {recordedServiceTierAdaptation(attempt.serviceTierAdaptation) && <div className="codex-request-diagnostics-hint">
+                    <p>{t('codex.apiService.logs.speedAdjusted', { tier: tierLabel(attempt.serviceTierAdaptation!.requestedTier) })}</p>
+                    <p>{t('codex.apiService.logs.officialDefaultSpeed')}</p>
+                  </div>}
+                  <CodexCapabilityFallbackTrace trace={attempt.capabilityFallback} accountDisplayNames={accountDisplayNames} maskAccountText={maskAccountText} />
                 </div>
               </li>)}
             </ol>}

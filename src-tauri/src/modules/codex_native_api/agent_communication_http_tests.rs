@@ -77,7 +77,14 @@ impl Host for TestHost {
                 )
             };
             Ok(Route {
+                continuity_account_id: None,
                 installation_profile: None,
+                official_authorization_revision: None,
+                official_registration_id: None,
+                official_fallback_registration_id: None,
+                official_fallback_authorization_revision: None,
+                authorization_scope_fingerprint: None,
+                official_fallback_failure: None,
                 transport_identity: None,
                 account_id: account.into(),
                 owner_id: format!("owner-{account}"),
@@ -91,6 +98,7 @@ impl Host for TestHost {
                 proxy_url: None,
                 proxy_route: None,
                 chatgpt: false,
+                chatgpt_plan: false,
                 wire_api: WireApi::Responses,
                 compact_endpoint: None,
                 websocket_endpoint: None,
@@ -371,13 +379,8 @@ async fn agent_communication_json_tool_messages_survive_restart_and_replay_witho
         let sent = seen.last().unwrap();
         assert_eq!(sent.0, "b");
         assert_eq!(sent.2["input"], child["input"]);
-        let parent = &seen[0];
         for field in ["session_id", "thread_id"] {
-            assert_ne!(
-                sent.2["client_metadata"][field],
-                parent.2["client_metadata"][field]
-            );
-            assert_ne!(
+            assert_eq!(
                 sent.2["client_metadata"][field],
                 child["client_metadata"][field]
             );

@@ -83,7 +83,7 @@ fn api_service_activation_uses_committed_binding_instead_of_previous_account() {
         (None, false),
         (Some(CODEX_API_SERVICE_BIND_ACCOUNT_ID), false),
     ] {
-        let mut store = InstanceStore::new();
+        let mut store = load_instance_store().unwrap();
         store.default_settings.bind_account_id = previous.map(str::to_owned);
         store.default_settings.follow_local_account = follow_local;
         store.default_settings.extra_args = "--existing-option".into();
@@ -154,7 +154,7 @@ fn old_reauth_status_does_not_hide_a_current_launch_setup_failure() {
     account.requires_reauth = true;
     account.reauth_reason = Some("refresh_token_expired".into());
     modules::codex_account::save_account(&account).unwrap();
-    for code in ["CODEX_SWITCH_BINDING_FAILED", "CODEX_PROCESS_SCAN_FAILED", "PROXY_ENTRY_PORT_UNAVAILABLE"] {
+    for code in ["CODEX_SWITCH_BINDING_FAILED", "CODEX_PROCESS_SCAN_FAILED", "PROXY_ENTRY_PORT_UNAVAILABLE", "APP_PATH_NOT_FOUND:codex"] {
         assert_eq!(modules::codex_account::format_account_switch_error(&account.id, code.into()), code);
     }
     assert!(modules::codex_account::load_account(&account.id).unwrap().requires_reauth);

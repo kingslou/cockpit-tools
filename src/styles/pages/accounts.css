@@ -133,6 +133,35 @@
   border: 1px dashed var(--border);
 }
 
+.antigravity-account-list-metadata {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.antigravity-account-list-metadata .tag-pill:not(.more),
+.antigravity-account-list-note {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.antigravity-account-list-metadata .tag-pill:not(.more) {
+  max-width: 35%;
+}
+
+.antigravity-account-list-metadata .tag-pill.more {
+  flex: none;
+}
+
+.antigravity-account-list-note {
+  flex: 1;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
 /* Card Quota Grid - Redesigned */
 .card-quota-grid {
   display: grid;
@@ -180,12 +209,95 @@
   padding-top: 4px;
 }
 
+.antigravity-card-footer {
+  flex-wrap: wrap;
+}
+
 .card-date {
   font-size: 10px;
   color: var(--text-muted);
   opacity: 0.7;
   padding: 0;
   background: transparent;
+}
+
+.account-last-used {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  gap: 4px;
+}
+.account-last-used svg {
+  flex-shrink: 0;
+}
+
+.account-last-used .alu-select,
+.account-last-used .alu-dropdown {
+  display: inline-flex;
+  align-items: center;
+  width: auto;
+  max-width: min(220px, 100%);
+  min-width: 0;
+}
+
+.account-last-used .alu-dropdown .single-select-dropdown-trigger {
+  min-height: 24px;
+  padding: 2px 6px;
+  gap: 6px;
+  border-radius: 6px;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+}
+
+.account-last-used .alu-dropdown .single-select-dropdown-trigger:hover:not(:disabled),
+.account-last-used .alu-dropdown .single-select-dropdown-trigger.open {
+  border-color: var(--border);
+  background: var(--bg-tertiary);
+  box-shadow: none;
+}
+
+.account-last-used .alu-dropdown .single-select-dropdown-value {
+  font-size: inherit;
+  font-weight: inherit;
+  color: inherit;
+}
+
+.account-last-used .alu-dropdown .single-select-dropdown-arrow {
+  width: 12px;
+  height: 12px;
+}
+
+.account-last-used .alu-select {
+  text-overflow: ellipsis;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  font-family: inherit;
+  cursor: pointer;
+  appearance: none;
+  padding: 3px 16px 3px 2px;
+  border-radius: 4px;
+  line-height: 1.4;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: right 7px center, right 3px center;
+  background-size: 4px 4px;
+  background-repeat: no-repeat;
+}
+.account-last-used .alu-select:hover {
+  border-color: var(--border-color);
+}
+.account-last-used .alu-select:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.account-last-used .alu-select:focus {
+  outline: none;
+  border-color: var(--accent-color, #3b82f6);
+  border-radius: 4px;
 }
 
 /* Minimalist Action Bar - No Background */
@@ -367,20 +479,17 @@
 }
 
 /* Style-only plan badge variants (#772); plan text stays raw. */
-.tier-badge.plan-badge-style-outline,
-.instance-plan-badge.plan-badge-style-outline {
+.tier-badge.plan-badge-style-outline {
   background: transparent !important;
   border-width: 1px;
   border-style: solid;
 }
-.tier-badge.plan-badge-style-soft,
-.instance-plan-badge.plan-badge-style-soft {
+.tier-badge.plan-badge-style-soft {
   filter: saturate(0.85);
   opacity: 0.92;
   border-radius: 999px;
 }
-.tier-badge.plan-badge-style-mono,
-.instance-plan-badge.plan-badge-style-mono {
+.tier-badge.plan-badge-style-mono {
   background: var(--bg-secondary, #2a2a2a) !important;
   color: var(--text-primary, #e8e8e8) !important;
   border: 1px solid var(--border-light, #444) !important;
@@ -703,7 +812,8 @@
   border-color: rgba(255,255,255,0.05);
 }
 
-[data-theme="dark"] .quota-compact-bar-track {
+[data-theme="dark"] .quota-compact-bar-track,
+[data-theme="dark"] .card-quota-grid .codex-quota-mini-track {
   background: rgba(255,255,255,0.1);
 }
 
@@ -722,28 +832,144 @@
   color: #94a3b8;
 }
 
-/* Custom quota columns layout for Antigravity */
-.card-quota-grid .quota-column,
-.quota-grid .quota-column {
+/* Single-column mini quota rows layout for Antigravity (aligned with Codex) */
+.accounts-page .card-quota-grid,
+.accounts-page .quota-grid {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
+}
+
+.accounts-page .account-table .codex-quota-mini-list {
+  min-width: 220px;
+}
+
+.accounts-page .antigravity-model-quota-details > summary {
+  color: var(--primary);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.accounts-page .antigravity-model-quota-details > summary:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.accounts-page .antigravity-model-quota-details > .codex-quota-mini-list,
+.accounts-page .antigravity-model-quota-details > .ag-quota-grid {
+  margin-top: 6px;
+}
+
+/* Antigravity Compact 2-Column Quota Matrix */
+.ag-quota-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
   min-width: 0;
 }
 
-.card-quota-grid .quota-column-title,
-.quota-grid .quota-column-title {
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--text-primary);
-  margin-bottom: 2px;
+.ag-quota-grid--list {
+  min-width: 240px;
 }
 
-.accounts-page .card-quota-grid,
-.accounts-page .quota-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr !important;
-  gap: 10px 12px;
+.ag-quota-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-tertiary) 75%, transparent);
+}
+
+.ag-quota-cell--full {
+  grid-column: 1 / -1;
+}
+
+.ag-quota-cell.low,
+.ag-quota-cell.critical {
+  background: color-mix(in srgb, var(--danger, #ef4444) 8%, var(--bg-tertiary));
+}
+
+.ag-quota-cell-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ag-quota-cell-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ag-quota-cell-pct {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.ag-quota-cell-pct.high {
+  color: var(--text-primary);
+}
+
+.ag-quota-cell-pct.medium {
+  color: var(--warning, #f59e0b);
+}
+
+.ag-quota-cell-pct.low,
+.ag-quota-cell-pct.critical {
+  color: var(--danger, #ef4444);
+}
+
+.ag-quota-cell-pct.neutral {
+  color: var(--text-muted, var(--text-secondary));
+  font-weight: 500;
+}
+
+.ag-quota-bar-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-secondary) 18%, transparent);
+  overflow: hidden;
+}
+
+.ag-quota-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.ag-quota-bar-fill.high {
+  background: var(--success, #22c55e);
+}
+
+.ag-quota-bar-fill.medium {
+  background: var(--warning, #f59e0b);
+}
+
+.ag-quota-bar-fill.low,
+.ag-quota-bar-fill.critical {
+  background: var(--danger, #ef4444);
+}
+
+.ag-quota-cell-reset {
+  font-size: 10.5px;
+  color: var(--text-muted, var(--text-secondary));
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Custom Sort Modal Styles (added for Antigravity custom sorting) */

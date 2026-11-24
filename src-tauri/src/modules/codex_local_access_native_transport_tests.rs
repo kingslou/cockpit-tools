@@ -189,7 +189,7 @@ async fn native_client_cache_separates_accounts_on_the_same_proxy_and_reuses_exa
         .unwrap()
         .retain_accounts(|account| account != first.account.id);
     assert_eq!(host.clients.lock().unwrap().len(), 1);
-    assert!(host.clients.lock().unwrap().entries.contains_key(&key_b));
+    assert!(host.clients.lock().unwrap().entries.values().any(|entry| entry.identity == key_b));
 }
 
 #[test]
@@ -208,6 +208,31 @@ fn native_client_cache_evicts_only_the_least_recently_used_entry() {
     assert!(cache.get("a").is_some());
     assert!(cache.get("b").is_none());
     assert!(cache.get("c").is_some());
+}
+
+#[tokio::test]
+async fn native_tls_invalidation_rebuilds_only_the_failed_generation() {
+    let host = NativeHostBridge::default();
+    let first = Inputs::new();
+    let mut other = first.clone();
+    other.account.id = "other-account".into();
+    let mut websocket = first.clone();
+    websocket.http1_only = true;
+    let (_, _, _, original) = native_http_client(&host, &first.collection, &first.account, &first.context()).await.unwrap();
+    let (_, _, _, other_identity) = native_http_client(&host, &other.collection, &other.account, &other.context()).await.unwrap();
+    let (_, _, _, websocket_identity) = native_http_client(&host, &websocket.collection, &websocket.account, &websocket.context()).await.unwrap();
+    assert!(native_contract::Host::invalidate_transport(&host, &original));
+    assert!(!native_contract::Host::invalidate_transport(&host, &original));
+    let (_, _, _, replacement) = native_http_client(&host, &first.collection, &first.account, &first.context()).await.unwrap();
+    assert_ne!(original, replacement);
+    assert!(!native_contract::Host::invalidate_transport(&host, &original), "late failure must not retire a newer pool");
+    let (_, _, _, current) = native_http_client(&host, &first.collection, &first.account, &first.context()).await.unwrap();
+    assert_eq!(current, replacement);
+    for (input, expected) in [(&other, other_identity), (&websocket, websocket_identity)] {
+        let (_, _, _, actual) = native_http_client(&host, &input.collection, &input.account, &input.context()).await.unwrap();
+        assert_eq!(actual, expected, "another account or protocol must keep its pool");
+    }
+    assert_eq!(host.clients.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -285,7 +310,7 @@ async fn native_client_eviction_keeps_an_active_response_alive_and_never_retains
     )
     .await
     .unwrap();
-    assert!(!host.clients.lock().unwrap().entries.contains_key(&key_a));
+    assert!(!host.clients.lock().unwrap().entries.values().any(|entry| entry.identity == key_a));
     release.notify_one();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), response.chunk())
@@ -311,9 +336,16 @@ async fn native_client_eviction_keeps_an_active_response_alive_and_never_retains
 
 include!("codex_local_access_native_proxy_bypass_tests.rs");
 include!("codex_local_access_native_proxy_startup_tests.rs");
+include!("codex_local_access_native_api_key_proxy_tests.rs");
 include!("codex_local_access_native_tls_lifecycle_tests.rs");
 
 const NATIVE_ALPN_DEADLINE: Duration = Duration::from_secs(5);
+
+fn native_test_tls_roots(root: rustls::pki_types::CertificateDer<'_>) -> Arc<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(root).unwrap();
+    Arc::new(roots)
+}
 
 /// A TLS-only peer records the negotiated protocol, then closes deliberately.
 /// The certificate is generated per fixture and trusted only by the test client.
@@ -321,11 +353,11 @@ async fn native_alpn_fixture(
     protocols: Vec<Vec<u8>>,
 ) -> (
     std::net::SocketAddr,
-    reqwest::Certificate,
+    rustls::pki_types::CertificateDer<'static>,
     tokio::task::JoinHandle<std::io::Result<Option<Vec<u8>>>>,
 ) {
     let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-    let root = reqwest::Certificate::from_der(certificate.cert.der()).unwrap();
+    let root = certificate.cert.der().clone();
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -382,10 +414,8 @@ fn native_alpn_is_scoped_to_oauth_responses_and_http1_pools_are_separate() {
 async fn native_codex_responses_tls_negotiates_h2_with_the_production_client_builder() {
     let (address, root, server) =
         native_alpn_fixture(vec![b"h2".to_vec(), b"http/1.1".to_vec()]).await;
-    let client = native_http_client_builder(true, false)
+    let client = native_codex_http_client_builder(native_test_tls_roots(root), false).unwrap()
         .no_proxy()
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(root)
         .timeout(NATIVE_ALPN_DEADLINE)
         .build()
         .unwrap();
@@ -406,10 +436,8 @@ async fn native_codex_responses_tls_falls_back_for_http1_only_and_no_alpn_peers(
     for protocols in [vec![b"http/1.1".to_vec()], vec![]] {
         let expected = protocols.first().cloned();
         let (address, root, server) = native_alpn_fixture(protocols).await;
-        let client = native_http_client_builder(true, false)
-            .no_proxy()
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(root)
+        let client = native_codex_http_client_builder(native_test_tls_roots(root), false).unwrap()
+        .no_proxy()
             .timeout(NATIVE_ALPN_DEADLINE)
             .build()
             .unwrap();
@@ -426,9 +454,9 @@ async fn native_codex_responses_tls_falls_back_for_http1_only_and_no_alpn_peers(
 async fn native_codex_responses_tls_rejects_an_untrusted_certificate() {
     let (address, _untrusted_root, server) =
         native_alpn_fixture(vec![b"h2".to_vec(), b"http/1.1".to_vec()]).await;
-    let client = native_http_client_builder(true, false)
+    let client = native_codex_http_client_builder(Arc::new(rustls::RootCertStore::empty()), false)
+        .unwrap()
         .no_proxy()
-        .tls_built_in_root_certs(false)
         .timeout(NATIVE_ALPN_DEADLINE)
         .build()
         .unwrap();
@@ -471,10 +499,8 @@ async fn native_codex_responses_tls_rejects_an_untrusted_certificate() {
 async fn native_codex_responses_tls_http11_websocket_upgrade_does_not_negotiate_h2() {
     let (address, root, server) =
         native_alpn_fixture(vec![b"h2".to_vec(), b"http/1.1".to_vec()]).await;
-    let client = native_http_client_builder(true, true)
+    let client = native_codex_http_client_builder(native_test_tls_roots(root), true).unwrap()
         .no_proxy()
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(root)
         .timeout(NATIVE_ALPN_DEADLINE)
         .build()
         .unwrap();
@@ -580,10 +606,8 @@ async fn native_codex_responses_h2_reads_large_chunked_sse_through_the_completed
         .await
         .expect("large H2 SSE fixture deadline");
     });
-    let client = native_http_client_builder(true, false)
+    let client = native_codex_http_client_builder(native_test_tls_roots(ca.der().clone()), false).unwrap()
         .no_proxy()
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(reqwest::Certificate::from_der(ca.der()).unwrap())
         .timeout(deadline)
         .build()
         .unwrap();
@@ -619,3 +643,6 @@ async fn native_codex_responses_h2_reads_large_chunked_sse_through_the_completed
     drop(client);
     server.await.unwrap();
 }
+
+include!("codex_local_access_native_transport_recovery_tests.rs");
+include!("codex_local_access_native_network_liveness_tests.rs");

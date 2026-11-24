@@ -139,7 +139,14 @@ impl Host for CooldownHost {
             let second = request.excluded_account_ids.iter().any(|id| id == "a");
             let account = if second { "b" } else { "a" };
             Ok(Route {
+                continuity_account_id: None,
                 installation_profile: None,
+                official_authorization_revision: None,
+                official_registration_id: None,
+                official_fallback_registration_id: None,
+                official_fallback_authorization_revision: None,
+                authorization_scope_fingerprint: None,
+                official_fallback_failure: None,
                 transport_identity: None,
                 account_id: account.into(),
                 owner_id: format!("owner-{account}"),
@@ -150,6 +157,7 @@ impl Host for CooldownHost {
                 proxy_url: None,
                 proxy_route: None,
                 chatgpt: self.oauth,
+                chatgpt_plan: false,
                 wire_api: WireApi::Responses,
                 compact_endpoint: None,
                 websocket_endpoint: None,
@@ -322,6 +330,9 @@ async fn http_transport_failover_excludes_only_this_request_but_real_status_mark
         drop(selections);
         task.abort();
         let _ = task.await;
+        // Shutdown drains requests, but Handle still owns the SQLite connection.
+        // Release it before removing the database directory on Windows.
+        drop(handle);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

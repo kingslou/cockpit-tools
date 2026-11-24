@@ -29,6 +29,17 @@ struct CodexRegisteredLaunch {
     executable: String,
 }
 
+#[cfg(any(test, target_os = "windows"))]
+const CODEX_REGISTRATION_RESULT_PREFIX: &str = "COCKPIT_CODEX_REGISTRATION:";
+#[cfg(any(test, target_os = "windows"))]
+const CODEX_PACKAGE_CLIENT_NOT_CREATED: &str = "CODEX_PACKAGE_CLIENT_NOT_CREATED: ";
+
+#[cfg(any(test, target_os = "windows"))]
+fn is_codex_package_registration_changed(error: &str) -> bool {
+    error == "CODEX_PACKAGE_REGISTRATION_CHANGED"
+        || error.starts_with("CODEX_PACKAGE_REGISTRATION_CHANGED:")
+}
+
 /// Local manifest data is a launch hint, never proof of current registration.
 /// The activation script still checks the registered family, application and exe.
 #[cfg(any(test, target_os = "windows"))]
@@ -147,7 +158,7 @@ fn activate_codex_package_with_refresh(
     let mut result = activate(&package);
     if result
         .as_ref()
-        .is_err_and(|error| error.contains("CODEX_PACKAGE_REGISTRATION_CHANGED"))
+        .is_err_and(|error| is_codex_package_registration_changed(error))
     {
         package = refresh()?;
         result = activate(&package);
@@ -216,8 +227,10 @@ foreach ($pkg in $packages) {{
   if ($matches.Count -gt 0) {{ break }}
 }}
 if ($matches.Count -gt 1) {{ throw 'Ambiguous registered Codex GUI applications' }}
-if ($matches.Count -eq 1) {{ $matches[0] | ConvertTo-Json -Compress }} else {{ Write-Output 'null' }}"#,
+if ($matches.Count -eq 1) {{ $payload = $matches[0] | ConvertTo-Json -Compress }} else {{ $payload = 'null' }}
+Write-Output ('{result_prefix}' + $payload)"#,
         exe = escape_powershell_single_quoted(&launch_path.to_string_lossy()),
+        result_prefix = CODEX_REGISTRATION_RESULT_PREFIX,
         package_query = codex_store_package_family_from_path(launch_path)
             .map(|family| format!(
                 "Get-AppxPackage -Name '{}' -ErrorAction Stop",
@@ -274,8 +287,17 @@ fn codex_launch_powershell_output(script: &str) -> Result<String, String> {
 
 #[cfg(any(test, target_os = "windows"))]
 fn parse_codex_registered_launch(output: &str) -> Result<Option<CodexRegisteredLaunch>, String> {
+    let mut records = output.lines().filter_map(|line| {
+        line.trim()
+            .trim_start_matches('\u{feff}')
+            .strip_prefix(CODEX_REGISTRATION_RESULT_PREFIX)
+    });
+    let payload = records.next().ok_or("Missing Codex package registration result")?;
+    if records.next().is_some() {
+        return Err("Multiple Codex package registration results".to_string());
+    }
     let registered: Option<CodexRegisteredLaunch> =
-        serde_json::from_str(output.trim_start_matches('\u{feff}'))
+        serde_json::from_str(payload)
             .map_err(|error| format!("Invalid package registration response: {error}"))?;
     if let Some(package) = &registered {
         if package.family_name.trim().is_empty()
@@ -286,47 +308,6 @@ fn parse_codex_registered_launch(output: &str) -> Result<Option<CodexRegisteredL
         }
     }
     Ok(registered)
-}
-
-/// Resolve the selected StartApps entry to its registered GUI executable before
-/// activation. A shell alias cannot carry a per-launch environment block.
-#[cfg(any(test, target_os = "windows"))]
-fn build_codex_default_registered_launch_probe(app_user_model_id: &str) -> Result<String, String> {
-    let (family, app_id) = app_user_model_id
-        .trim()
-        .split_once('!')
-        .filter(|(family, app_id)| {
-            !family.is_empty() && !app_id.is_empty() && !app_id.contains('!')
-        })
-        .ok_or_else(|| "Invalid Codex AppUserModelId".to_string())?;
-    Ok(format!(
-        r#"$ErrorActionPreference = 'Stop'
-$family = '{family}'
-$appId = '{app_id}'
-$pkg = Get-AppxPackage -Name '{package_name}' -ErrorAction Stop | Where-Object {{ $_.PackageFamilyName -ieq $family }} | Sort-Object Version -Descending | Select-Object -First 1
-if (-not $pkg) {{ throw 'Codex package is not registered' }}
-$root = [IO.Path]::GetFullPath($pkg.InstallLocation).TrimEnd('\')
-$matches = @()
-foreach ($application in (Get-AppxPackageManifest -Package $pkg -ErrorAction Stop).Package.Applications.Application) {{
-  if ($application.Id -ne $appId) {{ continue }}
-  $relative = [string]$application.Executable
-  if (-not $relative -or [IO.Path]::IsPathRooted($relative)) {{ continue }}
-  $exe = [IO.Path]::GetFullPath((Join-Path $root $relative))
-  if ($exe.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -and [IO.Path]::GetFileName($exe) -ieq 'ChatGPT.exe' -and (Test-Path -LiteralPath $exe -PathType Leaf)) {{
-    $matches += [PSCustomObject]@{{ family_name = [string]$pkg.PackageFamilyName; app_id = [string]$application.Id; executable = $exe }}
-  }}
-}}
-if ($matches.Count -ne 1) {{ throw 'No unique registered Codex GUI application' }}
-$matches[0] | ConvertTo-Json -Compress"#,
-        family = escape_powershell_single_quoted(family),
-        package_name = escape_powershell_single_quoted(
-            family
-                .rsplit_once('_')
-                .map(|(name, _)| name)
-                .unwrap_or(family)
-        ),
-        app_id = escape_powershell_single_quoted(app_id),
-    ))
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -445,7 +426,7 @@ fn launch_codex_via_package_identity(
     app_user_data_dir: &Path,
     extra_args: &[String],
     extra_env: &[(String, String)],
-) -> Result<(), String> {
+) -> Result<u32, String> {
     let mut env: Vec<(String, String)> = managed_proxy_env_pairs()
         .into_iter()
         .map(|(key, value)| (key.to_string(), value))
@@ -458,6 +439,10 @@ fn launch_codex_via_package_identity(
         extra_args,
         &env,
     )
+    .map_err(|error| match error.strip_prefix(CODEX_PACKAGE_CLIENT_NOT_CREATED) {
+        Some(message) => message.to_owned(),
+        None => error,
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -467,8 +452,8 @@ fn run_codex_package_activation(
     app_user_data_dir: Option<&Path>,
     extra_args: &[String],
     env: &[(String, String)],
-) -> Result<(), String> {
-    use codex_package_launcher::{LaunchReply, PendingReceipt};
+) -> Result<u32, String> {
+    use codex_package_launcher::PendingReceipt;
     let receipt = PendingReceipt::new().map_err(|error| error.to_string())?;
     let request = codex_package_launch_request(
         package,
@@ -506,19 +491,7 @@ fn run_codex_package_activation(
     } else {
         Duration::from_millis(100)
     };
-    let result = match receipt.wait(wait) {
-        Some(LaunchReply::Spawned { pid, validation_us, helper_has_console }) => {
-            crate::modules::logger::log_info(&format!("[Codex Start] native package validation_us={validation_us} helper_has_console={helper_has_console} spawned_pid={pid}"));
-            Ok(())
-        }
-        Some(LaunchReply::EntryStale) => Err("CODEX_PACKAGE_REGISTRATION_CHANGED: native package entry validation failed before client creation".into()),
-        Some(LaunchReply::Failed { message }) => Err(message),
-        Some(LaunchReply::Validated { .. }) => Err("Unexpected validation-only helper reply".into()),
-        None => match activation {
-            Err(error) => Err(error),
-            Ok(_) => Err("CODEX_ACTIVATION_UNCERTAIN: no helper receipt; client creation may already have occurred".into()),
-        }
-    };
+    let result = resolve_codex_package_activation_reply(receipt.wait(wait), activation);
     crate::modules::logger::log_info(&format!(
         "[Codex Start] activation command elapsed_ms={} success={}",
         started.elapsed().as_millis(),
@@ -527,11 +500,58 @@ fn run_codex_package_activation(
     result
 }
 
+#[cfg(any(test, target_os = "windows"))]
+fn resolve_codex_package_activation_reply(
+    reply: Option<codex_package_launcher::LaunchReply>,
+    activation: Result<String, String>,
+) -> Result<u32, String> {
+    use codex_package_launcher::LaunchReply;
+    match reply {
+        Some(LaunchReply::Spawned { pid, validation_us, helper_has_console }) => {
+            crate::modules::logger::log_info(&format!("[Codex Start] native package validation_us={validation_us} helper_has_console={helper_has_console} spawned_pid={pid}"));
+            Ok(pid)
+        }
+        Some(LaunchReply::EntryStale) => Err("CODEX_PACKAGE_REGISTRATION_CHANGED: native package entry validation failed before client creation".into()),
+        // A verified failure receipt is emitted only before a client PID exists.
+        Some(LaunchReply::Failed { message }) => Err(format!("{CODEX_PACKAGE_CLIENT_NOT_CREATED}{message}")),
+        Some(LaunchReply::Validated { .. }) => Err("Unexpected validation-only helper reply".into()),
+        None => match activation {
+            Err(error) if is_codex_package_registration_changed(&error)
+                || error.starts_with("CODEX_ACTIVATION_UNCERTAIN:") => Err(error),
+            Err(error) => Err(format!("CODEX_ACTIVATION_UNCERTAIN: {error}")),
+            Ok(_) => Err("CODEX_ACTIVATION_UNCERTAIN: no helper receipt; client creation may already have occurred".into()),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_process_package_family(
+    handle: windows::Win32::Foundation::HANDLE,
+    pid: u32,
+) -> Result<String, String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+    use windows::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
+    unsafe {
+        let mut size = 0;
+        let status = GetPackageFamilyName(handle, &mut size, PWSTR::null());
+        if status != ERROR_INSUFFICIENT_BUFFER || size == 0 || size > 32768 {
+            return Err(format!("GetPackageFamilyName pid={pid}: win32={}", status.0));
+        }
+        let mut buffer = vec![0u16; size as usize];
+        let status = GetPackageFamilyName(handle, &mut size, PWSTR(buffer.as_mut_ptr()));
+        if status != ERROR_SUCCESS {
+            return Err(format!("GetPackageFamilyName pid={pid}: win32={}", status.0));
+        }
+        Ok(String::from_utf16_lossy(
+            &buffer[..buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len())],
+        ))
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn verify_codex_process_package(pid: u32, expected_family: &str) -> Result<(), String> {
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
-    use windows::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -539,25 +559,7 @@ fn verify_codex_process_package(pid: u32, expected_family: &str) -> Result<(), S
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
             .map_err(|error| format!("OpenProcess pid={pid}: {error}"))?;
         let result = (|| {
-            let mut size = 0;
-            let status = GetPackageFamilyName(handle, &mut size, PWSTR::null());
-            if status != ERROR_INSUFFICIENT_BUFFER || size == 0 || size > 32768 {
-                return Err(format!(
-                    "GetPackageFamilyName pid={pid}: win32={}",
-                    status.0
-                ));
-            }
-            let mut buffer = vec![0u16; size as usize];
-            let status = GetPackageFamilyName(handle, &mut size, PWSTR(buffer.as_mut_ptr()));
-            if status != ERROR_SUCCESS {
-                return Err(format!(
-                    "GetPackageFamilyName pid={pid}: win32={}",
-                    status.0
-                ));
-            }
-            let actual = String::from_utf16_lossy(
-                &buffer[..buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len())],
-            );
+            let actual = read_windows_process_package_family(handle, pid)?;
             if !actual.eq_ignore_ascii_case(expected_family) {
                 return Err(format!(
                     "Package mismatch pid={pid}: expected={expected_family}, actual={actual}"
@@ -635,6 +637,7 @@ fn launch_windows_codex_managed_instance(
             .into_iter()
             .map(|(pid, _)| pid)
             .collect();
+    let mut receipt_pid = None;
     let mut child = if route == CodexManagedLaunchRoute::PackageIdentity {
         let registered = package.as_ref().expect("registered package route");
         crate::modules::logger::log_info(&format!(
@@ -652,7 +655,7 @@ fn launch_windows_codex_managed_instance(
                     app_user_data_dir,
                     extra_args,
                     extra_env,
-                )
+                ).map(|pid| { receipt_pid = Some(pid); })
             },
             || {
                 query_codex_registered_launch(configured)?
@@ -680,6 +683,9 @@ fn launch_windows_codex_managed_instance(
     };
     let expected = launch_path.to_string_lossy();
     let target = normalize_path_for_compare(&app_user_data_dir.to_string_lossy());
+    if receipt_pid.is_none() {
+        receipt_pid = child.as_ref().map(|child| child.id());
+    }
     let started = Instant::now();
     let mut stable_pid = None;
     let mut stable_since = Instant::now();
@@ -688,13 +694,16 @@ fn launch_windows_codex_managed_instance(
     while started.elapsed() < Duration::from_secs(15) {
         if let Some(child) = child.as_mut() {
             if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-                return Err(format!(
-                    "Codex exited before startup confirmation: {status}"
-                ));
+                // A successful launcher exit can hand off to the real client.
+                if !status.success() {
+                    return Err(format!("Codex exited before startup confirmation: {status}"));
+                }
             }
         }
         let entries = collect_codex_process_entries_from_sysinfo_fallback(&expected);
-        let candidate = codex_managed_launch_candidate(&entries, &target, &before);
+        let candidate = codex_receipt_candidate(receipt_pid, &before, |pid| {
+            verify_codex_launch_receipt_pid(pid, &expected, package.as_ref().map(|p| p.family_name.as_str()))
+        }).or_else(|| codex_managed_launch_candidate(&entries, &target, &before));
         let candidate = candidate.filter(|pid| is_pid_running(*pid));
         if candidate.is_some() && first_candidate_ms.is_none() {
             first_candidate_ms = Some(started.elapsed().as_millis());
@@ -730,11 +739,9 @@ fn launch_windows_codex_managed_instance(
         "[Codex Start] confirmation failed launch_path={} error={last_error}",
         launch_path.display()
     ));
-    if package.is_some() {
-        Err(fail(&launch_path, "confirmation", &last_error))
-    } else {
-        Err(format!("Codex startup confirmation failed: {last_error}"))
-    }
+    Err(format!("CODEX_START_CONFIRMATION_UNCERTAIN:{}", serde_json::json!({
+        "beforePids": before, "reason": last_error
+    })))
 }
 
 #[cfg(test)]

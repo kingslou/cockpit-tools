@@ -7,6 +7,8 @@ fn new_local_access_collection() -> Result<CodexLocalAccessCollection, String> {
         port: allocate_initial_local_port(CODEX_LOCAL_ACCESS_LOCALHOST_BIND_HOST)?,
         api_key: generate_local_api_key(),
         api_keys: Vec::new(),
+        account_pools: Vec::new(),
+        account_pool_revision: 0,
         access_scope: CodexLocalAccessScope::Localhost,
         client_base_url_host: CodexLocalAccessClientBaseUrlHost::default(),
         image_generation_mode: CodexLocalAccessImageGenerationMode::default(),
@@ -17,25 +19,36 @@ fn new_local_access_collection() -> Result<CodexLocalAccessCollection, String> {
         image_generation_model_catalog_revision: 0,
         image_generation_main_model: None,
         image_generation_account_policies: HashMap::new(),
+        chatgpt_plan_codex_image_policies: HashMap::new(),
+        chatgpt_plan_service_revision: 0,
+        paused_account_ids: Vec::new(),
+        official_account_source_ids: HashMap::new(),
+            official_account_bindings: HashMap::new(),
+        service_account_identity_fingerprints: HashMap::new(),
         image_generation_account_ids: Vec::new(),
         image_generation_account_models: HashMap::new(),
         gateway_mode: CodexLocalAccessGatewayMode::default(),
+        capability_fallback: Default::default(),
+        multi_agent: Default::default(),
         native_gateway_default_migrated: true,
         upstream_proxy_url: None,
         routing_strategy: CodexLocalAccessRoutingStrategy::default(),
         custom_routing_rules: Vec::new(),
         account_model_rules: Vec::new(),
+        account_quota_floors: HashMap::new(),
         model_aliases: Vec::new(),
         suppress_oauth_model_alias: false,
         model_pricing_version: DEFAULT_MODEL_PRICING_VERSION,
         model_pricings: Vec::new(),
         excluded_models: Vec::new(),
         session_affinity: true,
+        session_identity_mapping_enabled: true,
         session_affinity_ttl_ms: DEFAULT_SESSION_AFFINITY_TTL_MS,
         session_affinity_default_enabled_migrated: true,
         responses_websockets_enabled: false,
         max_retry_credentials: 0,
         max_retry_interval_ms: DEFAULT_MAX_RETRY_INTERVAL_MS,
+        continuous_overload_retry: false,
         timeouts: CodexLocalAccessTimeouts::default(),
         active_timeout_preset_id: BUILTIN_TIMEOUT_PRESET_LONG_WAIT_ID.to_string(),
         timeout_presets: Vec::new(),
@@ -60,7 +73,6 @@ fn append_eligible_local_access_account_ids(
     current_account_ids: &[String],
     requested_account_ids: Vec<String>,
     accounts: &[CodexAccount],
-    restrict_free_accounts: bool,
 ) -> (
     Vec<String>,
     Vec<String>,
@@ -90,7 +102,7 @@ fn append_eligible_local_access_account_ids(
             });
             continue;
         };
-        if let Some(reason) = local_access_ineligible_reason(account, restrict_free_accounts) {
+        if let Some(reason) = local_access_ineligible_reason(account) {
             skipped_accounts.push(CodexLocalAccessAppendAccountSkipped {
                 account_id,
                 reason: reason.to_string(),
@@ -248,17 +260,18 @@ async fn save_local_access_accounts_with_reload(
         }
     };
 
-    let accounts = codex_account::list_accounts_checked()?;
+    let accounts = tokio::task::spawn_blocking(codex_account::list_accounts_checked)
+        .await.map_err(|_| "CODEX_ACCOUNT_LOAD_FAILED".to_string())??;
     let valid_account_ids: HashSet<String> = accounts
         .iter()
-        .filter(|account| is_local_access_eligible_account(account, restrict_free_accounts))
+        .filter(|account| is_local_access_eligible_account(account))
         .map(|account| account.id.clone())
         .collect();
 
     let mut next_account_ids = Vec::new();
     let mut seen = HashSet::new();
     for account_id in account_ids {
-        if !valid_account_ids.contains(&account_id) {
+        if !valid_account_ids.contains(&account_id) && !(collection.account_ids.contains(&account_id) && service_account_paused(&collection, &account_id)) {
             continue;
         }
         if seen.insert(account_id.clone()) {
@@ -271,6 +284,7 @@ async fn save_local_access_accounts_with_reload(
         .filter(|account_id| !next_account_ids.iter().any(|next| next == *account_id))
         .cloned()
         .collect::<Vec<_>>();
+    crate::modules::chatgpt_plan_service::remember_modes_before_removal(&collection.account_ids, &removed_account_ids).await?;
     if !removed_account_ids.is_empty() {
         restore_removed_local_access_accounts(&removed_account_ids).await;
     }
@@ -338,17 +352,16 @@ async fn save_local_access_accounts_with_reload(
 pub async fn append_local_access_accounts(
     account_ids: Vec<String>,
 ) -> Result<CodexLocalAccessAppendAccountsResult, String> {
+    // Pool edits share this lock, including the member picker and its image settings.
+    let update_guard = image_configuration_update_lock().lock().await;
     ensure_runtime_loaded_without_start().await?;
 
     let existing_collection = {
         let runtime = gateway_runtime().lock().await;
         runtime.collection.clone()
     };
-    let restrict_free_accounts = existing_collection
-        .as_ref()
-        .map(|collection| collection.restrict_free_accounts)
-        .unwrap_or(true);
-    let accounts = codex_account::list_accounts_checked()?;
+    let accounts = tokio::task::spawn_blocking(codex_account::list_accounts_checked)
+        .await.map_err(|_| "CODEX_ACCOUNT_LOAD_FAILED".to_string())??;
     let current_account_ids = existing_collection
         .as_ref()
         .map(|collection| collection.account_ids.as_slice())
@@ -358,7 +371,6 @@ pub async fn append_local_access_accounts(
             current_account_ids,
             account_ids,
             &accounts,
-            restrict_free_accounts,
         );
 
     if !added_account_ids.is_empty() {
@@ -367,6 +379,10 @@ pub async fn append_local_access_accounts(
             None => new_local_access_collection()?,
         };
         collection.account_ids = next_account_ids;
+        collection.chatgpt_plan_service_revision = collection
+            .chatgpt_plan_service_revision
+            .checked_add(1)
+            .ok_or("CHATGPT_PLAN_SERVICE_CHANGED")?;
         collection.updated_at = now_ms();
         let (changed, _) = sanitize_collection_with_accounts(&mut collection, &accounts)?;
         if changed {
@@ -385,6 +401,7 @@ pub async fn append_local_access_accounts(
         }
     }
 
+    drop(update_guard);
     Ok(CodexLocalAccessAppendAccountsResult {
         state: snapshot_state_without_gateway_reload().await?,
         synced_account_ids,
@@ -481,6 +498,43 @@ pub async fn update_local_access_account_model_rules(
 
     ensure_gateway_matches_runtime().await?;
     snapshot_state().await
+}
+
+pub async fn update_local_access_account_quota_floor(
+    account_id: String,
+    minimum_remaining_percent: Option<i32>,
+) -> Result<CodexLocalAccessState, String> {
+    if minimum_remaining_percent.is_some_and(|floor| !(1..=100).contains(&floor)) {
+        return Err("CODEX_LOCAL_ACCESS_INVALID_QUOTA_FLOOR".into());
+    }
+    ensure_runtime_loaded_without_start().await?;
+    let _update = image_configuration_update_lock().lock().await;
+    {
+        let mut runtime = gateway_runtime().lock().await;
+        let collection = runtime.collection.as_ref().ok_or("本地接入集合尚未创建")?;
+        if !collection.account_ids.contains(&account_id) {
+            return Err("CODEX_LOCAL_ACCESS_QUOTA_FLOOR_ACCOUNT_UNAVAILABLE".into());
+        }
+        let account = codex_account::load_account(&account_id);
+        if minimum_remaining_percent.is_some() && account.as_ref().is_none_or(|account| {
+            account.is_api_key_auth() || account.is_agent_identity_auth() || account.is_web_session_auth()
+        }) {
+            return Err("CODEX_LOCAL_ACCESS_QUOTA_FLOOR_ACCOUNT_UNAVAILABLE".into());
+        }
+        let published = persist_account_quota_floor(
+            &local_access_file_path()?, &account_id, minimum_remaining_percent,
+        )?;
+        if let Some(collection) = &mut runtime.collection {
+            collection.account_quota_floors = published.account_quota_floors;
+            prune_account_quota_floors(collection);
+            collection.updated_at = collection.updated_at.max(published.updated_at);
+        }
+        if let Some(account) = account {
+            sync_runtime_quota_cooldowns(&mut runtime, &[account], now_ms());
+        }
+    }
+    emit_local_access_state_updated();
+    snapshot_state_without_gateway_reload().await
 }
 
 pub async fn update_local_access_model_rules(
@@ -606,6 +660,7 @@ pub async fn update_local_access_routing_options(
     max_concurrent_image_requests: u16,
     max_account_concurrency: u16,
     account_concurrency_wait_ms: u64,
+    session_identity_mapping_enabled: Option<bool>,
 ) -> Result<CodexLocalAccessState, String> {
     ensure_runtime_loaded().await?;
 
@@ -620,9 +675,14 @@ pub async fn update_local_access_routing_options(
 
     let responses_websockets_changed =
         collection.responses_websockets_enabled != responses_websockets_enabled;
-    let profile_websocket_sync_needed =
-        !responses_websockets_changed && local_access_profile_takeovers_need_sync(&collection);
+    let profile_websocket_sync_needed = !responses_websockets_changed
+        && collect_local_access_routing_sync_dirs(&collection)
+            .iter()
+            .any(|profile_dir| local_access_profile_takeover_needs_sync(profile_dir, &collection));
     collection.session_affinity = session_affinity;
+    if let Some(enabled) = session_identity_mapping_enabled {
+        collection.session_identity_mapping_enabled = enabled;
+    }
     collection.session_affinity_default_enabled_migrated = true;
     collection.session_affinity_ttl_ms =
         session_affinity_ttl_ms.clamp(SESSION_AFFINITY_TTL_MIN_MS, SESSION_AFFINITY_TTL_MAX_MS);
@@ -651,7 +711,27 @@ pub async fn update_local_access_routing_options(
 
     ensure_gateway_matches_runtime().await?;
     if responses_websockets_changed || profile_websocket_sync_needed {
-        ensure_local_access_profile_takeovers_from_runtime().await?;
+        let collection = gateway_runtime().lock().await.collection.clone();
+        if let Some(collection) = collection.as_ref().filter(|collection| collection.enabled) {
+            maintain_local_access_takeover_dirs(
+                collect_local_access_routing_sync_dirs(collection),
+                collection,
+            )
+            .await?;
+        }
+    }
+    // The automatic collector skips the shared default path while an OAuth
+    // client is running. This explicit command may sync its recorded profile.
+    if !account::is_dev_profile() {
+        tokio::task::spawn_blocking(|| {
+            let collection = gateway_runtime().blocking_lock().collection.clone();
+            if let Some(collection) = collection {
+                sync_owned_oauth_profile_websockets(&codex_account::get_codex_home(), &collection)?;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|error| format!("Codex WebSocket 配置同步失败: {error}"))??;
     }
     snapshot_state().await
 }
@@ -752,12 +832,7 @@ pub async fn update_local_access_upstream_proxy_config(
     snapshot_state().await
 }
 
-pub async fn update_local_access_gateway_mode(
-    gateway_mode: CodexLocalAccessGatewayMode,
-) -> Result<CodexLocalAccessState, String> {
-    switch_native_aware_gateway(gateway_mode).await?;
-    snapshot_state().await
-}
+
 
 pub async fn update_local_access_debug_logs(
     debug_logs: bool,
@@ -1077,6 +1152,20 @@ pub async fn remove_deleted_accounts_from_local_access_pool(
 pub async fn remove_local_access_accounts(
     account_ids: &[String],
 ) -> Result<CodexLocalAccessState, String> {
+    remove_local_access_accounts_inner(account_ids, false).await.map(|(state, _)| state)
+}
+
+pub(crate) async fn remove_local_access_members(
+    account_ids: &[String],
+) -> Result<(CodexLocalAccessState, Vec<String>), String> {
+    remove_local_access_accounts_inner(account_ids, true).await
+}
+
+async fn remove_local_access_accounts_inner(
+    account_ids: &[String],
+    only_members: bool,
+) -> Result<(CodexLocalAccessState, Vec<String>), String> {
+    let update_guard = image_configuration_update_lock().lock().await;
     ensure_runtime_loaded_without_start().await?;
 
     let maybe_collection = {
@@ -1085,17 +1174,23 @@ pub async fn remove_local_access_accounts(
     };
 
     let Some(mut collection) = maybe_collection else {
-        return snapshot_state().await;
+        drop(update_guard);
+        return Ok((snapshot_state().await?, Vec::new()));
     };
 
-    let remove_ids = account_ids
+    let mut remove_ids = account_ids
         .iter()
         .map(|id| id.trim())
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .collect::<HashSet<_>>();
+    if only_members {
+        let member_ids: HashSet<&str> = collection.account_ids.iter().map(String::as_str).collect();
+        remove_ids.retain(|id| member_ids.contains(id.as_str()));
+    }
     if remove_ids.is_empty() {
-        return snapshot_state().await;
+        drop(update_guard);
+        return Ok((snapshot_state().await?, Vec::new()));
     }
 
     let removed_account_ids = collection
@@ -1104,6 +1199,7 @@ pub async fn remove_local_access_accounts(
         .filter(|account_id| remove_ids.contains(*account_id))
         .cloned()
         .collect::<Vec<_>>();
+    crate::modules::chatgpt_plan_service::remember_modes_before_removal(&collection.account_ids, &removed_account_ids).await?;
     if !removed_account_ids.is_empty() {
         restore_removed_local_access_accounts(&removed_account_ids).await;
     }
@@ -1111,8 +1207,13 @@ pub async fn remove_local_access_accounts(
     let refs_changed = remove_account_refs_from_collection(&mut collection, &remove_ids);
     let (changed, _) = sanitize_collection(&mut collection)?;
     if !refs_changed && !changed {
-        return snapshot_state().await;
+        drop(update_guard);
+        return Ok((snapshot_state().await?, Vec::new()));
     }
+    collection.chatgpt_plan_service_revision = collection
+        .chatgpt_plan_service_revision
+        .checked_add(1)
+        .ok_or("CHATGPT_PLAN_SERVICE_CHANGED")?;
     collection.updated_at = now_ms();
     save_collection_to_disk(&collection)?;
 
@@ -1121,8 +1222,9 @@ pub async fn remove_local_access_accounts(
         sync_runtime_collection(&mut runtime, collection);
     }
 
+    drop(update_guard);
     ensure_gateway_matches_runtime().await?;
-    snapshot_state().await
+    Ok((snapshot_state().await?, removed_account_ids))
 }
 
 pub async fn rotate_local_access_api_key() -> Result<CodexLocalAccessState, String> {
@@ -1261,6 +1363,15 @@ pub async fn set_local_access_api_key_account_priority(
 }
 
 pub async fn update_local_access_api_key(
+    api_key_id: String, label: Option<String>, enabled: Option<bool>, model_prefix: Option<String>,
+    allowed_models: Option<Vec<String>>, excluded_models: Option<Vec<String>>, token_limit: Option<u64>,
+    account_ids: Option<Vec<String>>, inherit_account_pool: Option<bool>,
+) -> Result<CodexLocalAccessState, String> {
+    update_local_access_api_key_with_budget(api_key_id, label, enabled, model_prefix, allowed_models,
+        excluded_models, token_limit, account_ids, inherit_account_pool, None, None).await
+}
+
+pub async fn update_local_access_api_key_with_budget(
     api_key_id: String,
     label: Option<String>,
     enabled: Option<bool>,
@@ -1270,6 +1381,8 @@ pub async fn update_local_access_api_key(
     token_limit: Option<u64>,
     account_ids: Option<Vec<String>>,
     inherit_account_pool: Option<bool>,
+    budget: Option<CodexApiKeyBudget>,
+    max_reasoning_effort: Option<String>,
 ) -> Result<CodexLocalAccessState, String> {
     ensure_runtime_loaded_without_start().await?;
     let (maybe_collection, historical_token_used) = {
@@ -1305,6 +1418,10 @@ pub async fn update_local_access_api_key(
     if let Some(label) = label {
         collection.api_keys[index].label = normalize_api_key_label(Some(label.as_str()), "API Key");
     }
+    if let Some(budget) = budget {
+        validate_key_budget(&budget)?;
+        collection.api_keys[index].budget = budget;
+    }
     if let Some(enabled) = enabled {
         collection.api_keys[index].enabled = enabled;
     }
@@ -1316,6 +1433,14 @@ pub async fn update_local_access_api_key(
     }
     if let Some(excluded_models) = excluded_models {
         collection.api_keys[index].excluded_models = normalize_model_rule_list(excluded_models);
+    }
+    if let Some(value) = max_reasoning_effort {
+        collection.api_keys[index].max_reasoning_effort = if value.is_empty() {
+            None
+        } else {
+            Some(crate::models::codex_local_access::CodexReasoningLevel::parse(&value)
+                .ok_or("Unsupported maximum reasoning effort")?)
+        };
     }
     if let Some(token_limit) = token_limit {
         if token_limit > 0 && collection.api_keys[index].token_limit.is_none() {
@@ -1498,12 +1623,49 @@ pub async fn clear_local_access_stats() -> Result<CodexLocalAccessState, String>
     snapshot_state().await
 }
 
+#[derive(Default)]
+struct UpdateGatewayRecovery {
+    main: bool,
+    instance_keys: HashSet<String>,
+}
+
+static UPDATE_GATEWAY_RECOVERY: std::sync::LazyLock<TokioMutex<UpdateGatewayRecovery>> =
+    std::sync::LazyLock::new(|| TokioMutex::new(UpdateGatewayRecovery::default()));
+
 pub async fn prepare_local_access_gateway_for_restart() -> Result<CodexLocalAccessState, String> {
+    let mut recovery = UPDATE_GATEWAY_RECOVERY.lock().await;
     ensure_runtime_loaded_without_start().await?;
-    stop_all_sidecar_processes_for_app_shutdown().await?;
+    stop_all_sidecar_processes_for_app_shutdown(Some(&mut recovery)).await?;
 
     let runtime = gateway_runtime().lock().await;
     Ok(build_state_snapshot(&runtime))
+}
+
+pub async fn resume_local_access_after_failed_update() -> Result<(), String> {
+    let mut pending = UPDATE_GATEWAY_RECOVERY.lock().await;
+    let recovery = std::mem::take(&mut *pending);
+    let mut errors = Vec::new();
+    if recovery.main {
+        if let Err(error) = ensure_gateway_matches_runtime().await {
+            errors.push(format!("恢复 API 服务失败: {error}"));
+        }
+    }
+    if !recovery.instance_keys.is_empty() {
+        let processes = process::collect_codex_process_entries();
+        if let Err(error) =
+            restore_instance_gateways_after_failed_update(&recovery.instance_keys, &processes).await
+        {
+            errors.push(error);
+        }
+    }
+    if recovery.main || !recovery.instance_keys.is_empty() {
+        emit_local_access_state_updated();
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
 }
 
 /// 仅重启当前 API 服务 Sidecar，保留账号集合、API Key 和持久化配置。
@@ -1527,41 +1689,29 @@ pub async fn restart_local_access_sidecar() -> Result<CodexLocalAccessState, Str
     snapshot_state().await
 }
 
-pub async fn kill_local_access_port_processes() -> Result<CodexLocalAccessPortCleanupResult, String>
-{
-    if let Err(err) = ensure_runtime_loaded_without_start().await {
-        logger::log_codex_api_warn(&format!(
-            "[CodexLocalAccess] 清理端口前加载配置失败: {}",
-            err
-        ));
-        return Err(err);
-    }
-
+pub async fn kill_local_access_port_processes() -> Result<CodexLocalAccessPortCleanupResult, String> {
+    ensure_runtime_loaded_without_start().await?;
+    let lifecycle = gateway_lifecycle_lock().lock().await;
     let collection = {
         let runtime = gateway_runtime().lock().await;
         runtime.collection.clone()
     }
     .ok_or_else(|| "API 服务集合尚未创建".to_string())?;
 
-    stop_gateway().await;
-
-    let config_path = sidecar_config_path(&local_access_sidecar_dir()?);
-    let cleanup_result =
-        cleanup_managed_sidecar_port_processes(collection.port, config_path).await?;
-    let killed_count = match cleanup_result {
-        Ok(count) => count as u32,
-        Err(error) => {
-            logger::log_codex_api_warn(&format!(
-                "[CodexLocalAccess] 未清理非本实例端口进程，将继续尝试启动并准备随机端口兜底: port={}, error={}",
-                collection.port, error
-            ));
-            0
-        }
-    };
-
-    if collection.enabled {
-        ensure_gateway_matches_runtime().await?;
+    {
+        let _stop_request = GatewayStopRequestGuard::begin();
+        advance_gateway_lifecycle_generation();
+        stop_gateway_locked_checked("explicit_port_cleanup").await.1?;
     }
+    let config_path = sidecar_config_path(&local_access_sidecar_dir()?);
+    let killed_count =
+        cleanup_managed_sidecar_port_processes(collection.port, config_path).await?? as u32;
+    if local_access_gateway_should_run(&collection) {
+        ensure_gateway_matches_runtime_once_locked().await?;
+    } else {
+        wait_for_gateway_port_release(bind_host_for_collection(&collection), collection.port).await?;
+    }
+    drop(lifecycle);
 
     let state = snapshot_state().await?;
     Ok(CodexLocalAccessPortCleanupResult {
@@ -1570,15 +1720,40 @@ pub async fn kill_local_access_port_processes() -> Result<CodexLocalAccessPortCl
     })
 }
 
+pub async fn change_random_local_access_port() -> Result<CodexLocalAccessState, String> {
+    ensure_runtime_loaded_without_start().await?;
+    let lifecycle = gateway_lifecycle_lock().lock().await;
+    let (bind_host, previous_port) = {
+        let runtime = gateway_runtime().lock().await;
+        let collection = runtime
+            .collection
+            .as_ref()
+            .ok_or_else(|| "本地接入集合尚未创建".to_string())?;
+        (bind_host_for_collection(collection).to_owned(), collection.port)
+    };
+    let port = allocate_random_local_port_excluding(&bind_host, Some(previous_port))?;
+    persist_recovered_local_access_port(port).await?;
+    let result = ensure_gateway_matches_runtime_once_locked().await;
+    if let Err(error) = &result {
+        gateway_runtime().lock().await.last_error = Some(error.clone());
+    }
+    drop(lifecycle);
+    emit_local_access_state_updated();
+    result?;
+    ensure_local_access_profile_takeovers_from_runtime().await?;
+    snapshot_state().await
+}
+
 pub async fn update_local_access_port(port: u16) -> Result<CodexLocalAccessState, String> {
     ensure_runtime_loaded_without_start().await?;
+    let lifecycle = gateway_lifecycle_lock().lock().await;
 
     let maybe_collection = {
         let runtime = gateway_runtime().lock().await;
         runtime.collection.clone()
     };
 
-    let Some(mut collection) = maybe_collection else {
+    let Some(collection) = maybe_collection else {
         return Err("本地接入集合尚未创建".to_string());
     };
 
@@ -1588,17 +1763,12 @@ pub async fn update_local_access_port(port: u16) -> Result<CodexLocalAccessState
         Some(collection.port),
     )?;
     if collection.port == port {
+        drop(lifecycle);
         return snapshot_state().await;
     }
 
-    collection.port = port;
-    collection.updated_at = now_ms();
-    save_collection_to_disk(&collection)?;
-
-    {
-        let mut runtime = gateway_runtime().lock().await;
-        sync_runtime_collection(&mut runtime, collection);
-    }
+    persist_recovered_local_access_port(port).await?;
+    drop(lifecycle);
 
     ensure_gateway_matches_runtime().await?;
     snapshot_state().await
@@ -1673,14 +1843,14 @@ pub async fn set_local_access_enabled(enabled: bool) -> Result<CodexLocalAccessS
             let generation = current_gateway_lifecycle_generation();
             let restore_deadline = Instant::now() + Duration::from_secs(30);
             let restore_worker = tauri::async_runtime::spawn_blocking(move || {
-                restore_takeover_profiles_after_disable_checked(&next_collection, || {
+                restore_takeover_profiles_after_disable_with_projects(&next_collection, || {
                     if Instant::now() >= restore_deadline
                         || gateway_lifecycle_generation_changed(generation)
                     {
                         return Err("恢复客户端配置已超时或被新的启停操作替代，请重试".to_string());
                     }
                     Ok(())
-                })
+                }, true)
             });
             let restore_result = match timeout(Duration::from_secs(30), restore_worker).await {
                 Ok(result) => result
@@ -1688,8 +1858,11 @@ pub async fn set_local_access_enabled(enabled: bool) -> Result<CodexLocalAccessS
                     .and_then(|result| result),
                 Err(_) => Err("恢复客户端配置超时，请重试".to_string()),
             };
-            finish_local_access_disable(gateway_result, || restore_result)?;
-            snapshot_state_without_gateway_reload().await
+            let project_state_deferred = restore_result.as_ref().copied().unwrap_or(false);
+            finish_local_access_disable(gateway_result, || restore_result.map(|_| ()))?;
+            let mut state = snapshot_state_without_gateway_reload().await?;
+            state.project_state_deferred = project_state_deferred;
+            Ok(state)
         }
     }
     .await;
@@ -1713,12 +1886,64 @@ pub async fn restore_local_access_gateway() {
         runtime.loaded = true;
         runtime.last_error = Some(err.clone());
         logger::log_codex_api_warn(&format!("[CodexLocalAccess] 初始化失败: {}", err));
+    } else {
+        schedule_monthly_token_alert_check();
+    }
+}
+
+// Upgrade cleanup only: retired Go processes can be stopped, never started.
+#[cfg(target_os = "windows")]
+fn retired_sidecar_binary_file_names() -> Vec<String> {
+    let target = env!("COCKPIT_RUST_TARGET");
+    if cfg!(target_os = "windows") {
+        vec![
+            format!("{CODEX_LOCAL_ACCESS_SIDECAR_BIN_NAME}.exe"),
+            format!("{CODEX_LOCAL_ACCESS_SIDECAR_BIN_NAME}-{target}.exe"),
+        ]
+    } else {
+        vec![
+            CODEX_LOCAL_ACCESS_SIDECAR_BIN_NAME.to_string(),
+            format!("{CODEX_LOCAL_ACCESS_SIDECAR_BIN_NAME}-{target}"),
+        ]
     }
 }
 
 #[cfg(target_os = "windows")]
+fn push_retired_sidecar_binary_candidates(candidates: &mut Vec<PathBuf>, dir: &Path) {
+    for name in retired_sidecar_binary_file_names() {
+        let path = dir.join(name);
+        if !candidates.iter().any(|candidate| candidate == &path) {
+            candidates.push(path);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn retired_sidecar_binary_candidates() -> Result<Vec<PathBuf>, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("读取当前程序路径失败: {}", e))?;
+    let parent = exe
+        .parent()
+        .ok_or_else(|| format!("当前程序路径缺少父目录: {}", exe.display()))?;
+    let mut candidates = Vec::new();
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dev_sidecar_dir = manifest_dir.join("../sidecars/cockpit-cliproxy/bin");
+
+    if cfg!(debug_assertions) {
+        push_retired_sidecar_binary_candidates(&mut candidates, &dev_sidecar_dir);
+    }
+    push_retired_sidecar_binary_candidates(&mut candidates, parent);
+    if let Some(contents_dir) = parent.parent() {
+        push_retired_sidecar_binary_candidates(&mut candidates, &contents_dir.join("Resources"));
+    }
+    if !cfg!(debug_assertions) {
+        push_retired_sidecar_binary_candidates(&mut candidates, &dev_sidecar_dir);
+    }
+    Ok(candidates)
+}
+
+#[cfg(target_os = "windows")]
 fn close_installed_sidecar_processes_by_path(timeout_secs: u64) -> Result<usize, String> {
-    let candidates = sidecar_binary_candidates()?
+    let candidates = retired_sidecar_binary_candidates()?
         .into_iter()
         .filter(|path| path.exists())
         .collect::<Vec<_>>();
@@ -1735,20 +1960,30 @@ fn close_installed_sidecar_processes_by_path(timeout_secs: u64) -> Result<usize,
     Ok(closed)
 }
 
-async fn stop_all_sidecar_processes_for_app_shutdown() -> Result<(), String> {
+async fn stop_all_sidecar_processes_for_app_shutdown(
+    mut update_recovery: Option<&mut UpdateGatewayRecovery>,
+) -> Result<(), String> {
     let mut errors = Vec::new();
     #[cfg(target_os = "windows")]
     let preserve_running_mixed_gateway = has_running_persisted_mixed_model_gateway();
 
+    if let Some(recovery) = update_recovery.as_deref_mut() {
+        recovery.main |= GATEWAY_PREPARING.load(Ordering::SeqCst);
+    }
     let stopped_endpoint = stop_gateway().await;
     if let Some(endpoint) = stopped_endpoint {
+        if let Some(recovery) = update_recovery.as_deref_mut() {
+            recovery.main = true;
+        }
         if let Err(error) = wait_for_gateway_port_release(&endpoint.bind_host, endpoint.port).await
         {
             errors.push(format!("等待 API 服务 sidecar 释放端口失败: {}", error));
         }
     }
 
-    let provider_endpoints = stop_all_provider_gateways_for_app_shutdown().await;
+    let provider_endpoints = stop_all_provider_gateways_for_app_shutdown(
+        update_recovery.map(|recovery| &mut recovery.instance_keys),
+    ).await;
     for endpoint in provider_endpoints {
         if let Err(error) = wait_for_gateway_port_release(&endpoint.bind_host, endpoint.port).await
         {
@@ -1776,7 +2011,7 @@ async fn stop_all_sidecar_processes_for_app_shutdown() -> Result<(), String> {
 }
 
 pub async fn shutdown_local_access_gateway_for_app_exit() {
-    if let Err(error) = stop_all_sidecar_processes_for_app_shutdown().await {
+    if let Err(error) = stop_all_sidecar_processes_for_app_shutdown(None).await {
         logger::log_codex_api_warn(&format!(
             "[CodexLocalAccess] 应用退出时关闭 sidecar 失败: {}",
             error

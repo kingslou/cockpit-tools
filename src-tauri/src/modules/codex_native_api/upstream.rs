@@ -24,16 +24,27 @@ pub(super) async fn canonical_stream(
     route: &Route,
     compact: bool,
     grok_context: Option<super::grok_wire::Context>,
+    plan_tools_context: Option<super::chatgpt_plan_tools::Context>,
+    multi_agent_context: super::multi_agent_compat::Context,
     request_body: &Value,
+    anthropic_search_scope: Option<String>,
     idle_timeout: Duration,
 ) -> Result<CanonicalStream, ServiceError> {
-    let chat = route.wire_api == WireApi::Chat && !compact;
+    let chat = route.wire_api == WireApi::Chat && (!compact || route.compact_endpoint.is_none());
+    let anthropic = route.wire_api == WireApi::Anthropic;
+    let mut search_context = None;
     let chat_context = if chat {
-        super::chat_upstream::ToolContext::from_responses(request_body)
-    } else {
-        super::chat_upstream::ToolContext::default()
-    };
-    let convert = response.status().is_success() && (chat || grok_context.is_some());
+        if super::chatgpt_plan_tools::has_client_declaration(request_body) {
+            let mut tools_body = request_body.clone();
+            search_context = Some(super::chatgpt_plan_tools::prepare(&mut tools_body)?);
+            super::chat_upstream::ToolContext::from_responses(&tools_body)
+        } else { super::chat_upstream::ToolContext::from_responses(request_body) }
+    } else { super::chat_upstream::ToolContext::default() };
+    let convert = response.status().is_success()
+        && (chat || anthropic
+            || grok_context.is_some()
+            || plan_tools_context.is_some()
+            || multi_agent_context.is_active());
     let CanonicalStream {
         bytes: mut upstream,
         is_sse,
@@ -77,26 +88,59 @@ pub(super) async fn canonical_stream(
                 None => break,
             }
         }
-        let value: Value = serde_json::from_slice(&data).map_err(|_| {
+        let mut value: Value = serde_json::from_slice(&data).map_err(|_| {
             ServiceError::new(
                 502,
                 "invalid_chat_upstream_response",
                 "Upstream returned invalid JSON",
             )
         })?;
-        let canonical = if chat {
+        multi_agent_context.restore(&mut value);
+        let mut canonical = if anthropic {
+            super::anthropic::messages_to_response(&value, &route.model, request_body)?
+        } else if chat {
             super::chat_upstream::chat_to_response_with_context(
                 &value,
                 &route.model,
                 &chat_context,
             )?
-        } else {
-            super::grok_wire::restore_event(&mut grok_context.unwrap_or_default(), value)?
+        } else if let Some(mut context) = plan_tools_context.clone() {
+            super::chatgpt_plan_tools::restore_event(&mut context, value)?
+                .pop()
+                .ok_or_else(|| {
+                    ServiceError::new(
+                        502,
+                        "invalid_upstream_response",
+                        "Upstream returned no response",
+                    )
+                })?
+        } else if let Some(mut context) = grok_context {
+            super::grok_wire::restore_event(&mut context, value)?
                 .pop()
                 .ok_or_else(|| {
                     ServiceError::new(502, "invalid_grok_response", "Grok returned no response")
                 })?
+        } else {
+            value
         };
+        if chat {
+            if let Some(context) = search_context.as_mut() {
+                canonical = super::chatgpt_plan_tools::restore_event(context, canonical)?.pop()
+                    .ok_or_else(|| ServiceError::new(502,"invalid_chat_upstream_response","Chat adapter returned no response"))?;
+            }
+        }
+        // Adapters can restore echoed tool declarations from their own wire
+        // context. Keep the client-facing namespace canonical there as well.
+        multi_agent_context.restore(&mut canonical);
+        if anthropic {state.anthropic_search.record(anthropic_search_scope.as_deref(),&canonical);}
+        if (anthropic || chat) && (compact || super::anthropic_compact::triggered(request_body)) {
+            canonical = super::anthropic_compact::finish(canonical, &route.model)?;
+            if !compact {
+                let events=super::anthropic_compact::events(canonical,&route.model)?;
+                let data:String=events.iter().map(|event|format!("event: {}\ndata: {event}\n\n",event["type"].as_str().unwrap())).collect();
+                return Ok(CanonicalStream{is_sse:true,bytes:stream::once(async move{Ok(Bytes::from(data))}).boxed()});
+            }
+        }
         if !compact
             && super::grok_errors::applies(route)
             && super::grok_wire::compaction::triggered(request_body)
@@ -121,18 +165,29 @@ pub(super) async fn canonical_stream(
             bytes: stream::once(async move { Ok(Bytes::from(canonical.to_string())) }).boxed(),
         });
     }
-    let state = ChatStream::new(
+    let mut state = ChatStream::new(
         upstream,
-        if chat {
+        if anthropic {
+            Transform::Anthropic(super::anthropic::ResponsesStreamAdapter::new(route.model.clone(), request_body)?.with_search_cache(state.anthropic_search.clone(),anthropic_search_scope))
+        } else if chat {
             Transform::Chat(super::chat_upstream::ResponsesStreamAdapter::with_context(
                 route.model.clone(),
                 chat_context,
-            ))
+            ), search_context)
+        } else if let Some(context) = plan_tools_context {
+            Transform::Plan(context)
+        } else if let Some(context) = grok_context {
+            Transform::Grok(context)
         } else {
-            Transform::Grok(grok_context.unwrap_or_default())
+            Transform::Responses
         },
-        state.options.max_event_bytes,
+        if route.wire_api != super::contract::WireApi::Responses && !route.chatgpt {
+            state.options.max_provider_event_bytes
+        } else {
+            state.options.max_event_bytes
+        },
     );
+    state.multi_agent_context = multi_agent_context;
     let bytes = stream::unfold(state, |mut state| async move {
         loop {
             if let Some(item) = state.pending.pop_front() {
@@ -147,7 +202,7 @@ pub(super) async fn canonical_stream(
                     Ok(events) => {
                         let mut failure = None;
                         for frame in events {
-                            if matches!(&state.adapter, Transform::Chat(_)) {
+                            if matches!(&state.adapter, Transform::Chat(..)) {
                                 if let Some(error) =
                                     super::upstream_errors::chat_frame_failure(&frame)
                                 {
@@ -162,7 +217,7 @@ pub(super) async fn canonical_stream(
                             let Some(event) = frame.value else {
                                 continue;
                             };
-                            match state.adapter.push(&event) {
+                            match state.push(event) {
                                 Ok(events) => enqueue(&mut state.pending, events),
                                 Err(error) => {
                                     failure = Some(error);
@@ -193,7 +248,7 @@ pub(super) async fn canonical_stream(
                 Some(Err(error)) => Err(transport_failure(
                     502,
                     "upstream_stream_error",
-                    "Chat upstream disconnected",
+                    "Upstream response stream disconnected",
                     &error,
                 )),
                 None => {
@@ -203,7 +258,7 @@ pub(super) async fn canonical_stream(
                         Ok(events) => {
                             let mut result = Ok(());
                             for frame in events {
-                                if matches!(&state.adapter, Transform::Chat(_)) {
+                                if matches!(&state.adapter, Transform::Chat(..)) {
                                     if let Some(error) =
                                         super::upstream_errors::chat_frame_failure(&frame)
                                     {
@@ -218,7 +273,7 @@ pub(super) async fn canonical_stream(
                                 let Some(event) = frame.value else {
                                     continue;
                                 };
-                                match state.adapter.push(&event) {
+                                match state.push(event) {
                                     Ok(events) => enqueue(&mut state.pending, events),
                                     Err(error) => {
                                         result = Err(error);
@@ -247,7 +302,7 @@ pub(super) async fn canonical_stream(
                 } else {
                     state
                         .pending
-                        .push_back(Err(std::io::Error::other(error.message)));
+                        .push_back(Err(std::io::Error::other(error)));
                 }
             }
         }
@@ -265,6 +320,7 @@ pub(super) async fn raw_stream(
     response: reqwest::Response,
     idle_timeout: Duration,
 ) -> Result<CanonicalStream, ServiceError> {
+    let response = super::http_compression::decode_response(response)?;
     let mut is_sse = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -366,6 +422,7 @@ struct ChatStream {
     source: ByteStream,
     decoder: SseDecoder,
     adapter: Transform,
+    multi_agent_context: super::multi_agent_compat::Context,
     pending: VecDeque<Result<Bytes, std::io::Error>>,
     finished: bool,
 }
@@ -377,33 +434,57 @@ impl ChatStream {
             // Preserve output evidence until the HTTP/WS delivery collector.
             decoder: SseDecoder::without_output_repair(limit),
             adapter,
+            multi_agent_context: Default::default(),
             pending: VecDeque::new(),
             finished: false,
         }
     }
+    fn push(&mut self, mut event: Value) -> Result<Vec<Value>, ServiceError> {
+        self.multi_agent_context.restore(&mut event);
+        let mut events = self.adapter.push(&event)?;
+        for event in &mut events {
+            self.multi_agent_context.restore(event);
+        }
+        Ok(events)
+    }
+}
+
+fn restore_chat_search(events: Vec<Value>, context: &mut Option<super::chatgpt_plan_tools::Context>) -> Result<Vec<Value>, ServiceError> {
+    let Some(context) = context else { return Ok(events); };
+    let mut restored = Vec::new();
+    for event in events { restored.extend(super::chatgpt_plan_tools::restore_event(context,event)?); }
+    Ok(restored)
 }
 
 enum Transform {
-    Chat(super::chat_upstream::ResponsesStreamAdapter),
+    Responses,
+    Anthropic(super::anthropic::ResponsesStreamAdapter),
+    Chat(super::chat_upstream::ResponsesStreamAdapter, Option<super::chatgpt_plan_tools::Context>),
     Grok(super::grok_wire::Context),
+    Plan(super::chatgpt_plan_tools::Context),
 }
 impl Transform {
     fn push(&mut self, value: &Value) -> Result<Vec<Value>, ServiceError> {
         match self {
-            Self::Chat(adapter) => adapter.push(value),
+            Self::Responses => Ok(vec![value.clone()]),
+            Self::Anthropic(adapter) => adapter.push(value),
+            Self::Chat(adapter, context) => restore_chat_search(adapter.push(value)?, context),
             Self::Grok(context) => super::grok_wire::restore_event(context, value.clone()),
+            Self::Plan(context) => super::chatgpt_plan_tools::restore_event(context, value.clone()),
         }
     }
     fn finish(&mut self) -> Result<Vec<Value>, ServiceError> {
         match self {
-            Self::Chat(adapter) => adapter.finish(),
-            Self::Grok(_) => Ok(Vec::new()),
+            Self::Chat(adapter, context) => restore_chat_search(adapter.finish()?, context),
+            Self::Anthropic(adapter) => adapter.finish(),
+            Self::Grok(_) | Self::Plan(_) | Self::Responses => Ok(Vec::new()),
         }
     }
     fn finish_done(&mut self) -> Result<Vec<Value>, ServiceError> {
         match self {
-            Self::Chat(adapter) => adapter.finish_done(),
-            Self::Grok(_) => Ok(Vec::new()),
+            Self::Chat(adapter, context) => restore_chat_search(adapter.finish_done()?, context),
+            Self::Anthropic(adapter) => adapter.finish(),
+            Self::Grok(_) | Self::Plan(_) | Self::Responses => Ok(Vec::new()),
         }
     }
 }
@@ -478,7 +559,7 @@ mod output_repair_tests {
         let restored_tool =
             json!({"type":"custom_tool_call","name":"shell","call_id":"c","input":"pwd"});
         assert_eq!(ws_events[1]["item"], restored_tool);
-        let mut collector = super::super::output_items::OutputCollector::new(4096);
+        let mut collector = super::super::output_items::OutputCollector::new();
         let changed: Vec<_> = ws_events
             .iter_mut()
             .map(|event| collector.observe(event).unwrap())

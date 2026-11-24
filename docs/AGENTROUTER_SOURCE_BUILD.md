@@ -1,18 +1,19 @@
 # 含 AgentRouter 修复的 Windows 源码构建
 
-本次修改基于 Cockpit Tools v1.3.70，基线提交为
-`7fa0a092df0f1f1070019782e8608e441a6dda09`，本地分支为
+当前源码已合入 Cockpit Tools v1.4.2 及后续 main，基线提交为
+`6fb8221f5d0104fc18bce65ed6c82d7d7e75afea`，本地分支为
 `codex/fix-agentrouter-client-headers`。
 
 ## 修复内容
 
-Provider Gateway 新建上游请求时，会丢失 Codex 请求原有的 `User-Agent` 和
-`Originator`。AgentRouter 因此可能返回 `401 unauthorized client detected`。
+旧版 Go Provider Gateway 丢失真实客户端的 `User-Agent` 和 `Originator`，
+导致 AgentRouter 返回 `401 unauthorized client detected`。
 
-`sidecars/cockpit-cliproxy/provider_gateway.go` 现在仅在上游主机名为
-`agentrouter.org` 时透传这两个真实请求头。缺少的标识不会补造，其他供应商的
-行为不变；上游 `Authorization` 仍由供应商 API Key 生成，不复制客户端的
-Authorization、Cookie 或 ChatGPT 账号头。
+上游已移除 Go 侧车，当前复用 Rust 原生网关的通用请求头透传实现：
+`src-tauri/src/modules/codex_native_api/server.rs` 中的 `outbound_headers`
+保留这两个标识，过滤客户端 Authorization、Cookie、API Key 和 ChatGPT 账号头；
+`mapping.rs` 再叠加选定供应商凭据。Responses 和 Chat 请求都经过该路径。
+因此不再保留或打包旧 Go 补丁，也不需要增加一套重复的请求头逻辑。
 
 修复覆盖 Responses 和 Chat Completions 两种 Provider Gateway 协议。
 它不包含当前电脑的账号、API Key 或混合模型路由配置，也不修改官方 OAuth 执行路径。
@@ -37,10 +38,9 @@ Authorization、Cookie 或 ChatGPT 账号头。
 - Node.js 22 LTS，至少 22.12，附带 npm。
 - Rust stable，使用 `x86_64-pc-windows-msvc` 工具链，确保 `cargo` 可用。
 - Visual Studio 2022 或 Build Tools，安装“使用 C++ 的桌面开发”、MSVC v143 和 Windows SDK。
-- Go 1.26 或更新版本，确保 `go` 可用；最低版本以侧车的 `go.mod` 为准。
 - Microsoft Edge WebView2 Runtime，用于运行桌面应用。
 
-首次构建需要联网获取 npm、Cargo、Go 依赖及 Tauri 安装包工具。
+首次构建需要联网获取 npm、Cargo 依赖及 Tauri 安装包工具。
 Visual Studio 安装在自定义目录时，推荐使用它的 **Developer PowerShell for VS 2022**。
 仓库的构建脚本仅自动识别几种默认安装路径。
 
@@ -58,23 +58,20 @@ go version
 npm ci
 if ($LASTEXITCODE -ne 0) { throw 'npm ci 失败' }
 
-# 确保本次从修改后的 Go 源码重新构建网关。
-Remove-Item Env:COCKPIT_SKIP_CLIPROXY_BUILD -ErrorAction SilentlyContinue
-
 # 使用仓库已有的 CI 配置，关闭官方更新签名产物的生成。
 npm run tauri -- build --bundles nsis --config src-tauri/tauri.ci.conf.json
 if ($LASTEXITCODE -ne 0) { throw 'Cockpit 安装包构建失败' }
 ```
 
-此配置只关闭更新签名产物的生成，无需官方更新私钥，应用版本仍为 1.3.70。
-构建走 Tauri CLI，会先打包前端，再由 `src-tauri/build.rs` 编译本地 Go 侧车，
-最后将其加入安装包。完整安装包不应通过直接执行 `cargo build` 生成。
+此配置只关闭更新签名产物的生成，无需官方更新私钥。上游当前应用版本字段为
+1.4.2，但此源码还包含正式标签之后的 main 改动，并非原版 v1.4.2 安装包。
+构建走 Tauri CLI，先打包前端，再编译包含原生网关的 Rust 主程序。
+完整安装包不应通过直接执行 `cargo build` 生成。
 
 默认产物位置（未设置 `CARGO_TARGET_DIR`、未额外指定 `--target`）：
 
 ```text
 target/release/bundle/nsis/*-setup.exe
-sidecars/cockpit-cliproxy/bin/cockpit-cliproxy-x86_64-pc-windows-msvc.exe
 ```
 
 把生成的 **NSIS 安装程序** 复制到其他 Windows x64 电脑安装即可，
@@ -88,20 +85,18 @@ sidecars/cockpit-cliproxy/bin/cockpit-cliproxy-x86_64-pc-windows-msvc.exe
 
 ## 定向验证
 
-请求头回归测试使用内存中的模拟上游，不访问 AgentRouter，也不需要真实密钥：
+请求头回归测试使用本地模拟上游，不访问 AgentRouter，也不需要真实密钥：
 
 ```powershell
-Push-Location sidecars/cockpit-cliproxy
-try {
-    go test . -run '^TestProviderGatewayClientHeaders' -count=1
-    if ($LASTEXITCODE -ne 0) { throw '客户端头回归测试失败' }
-} finally {
-    Pop-Location
-}
+cargo test --locked -p cockpit-tools --lib ingress_network_headers -- --test-threads=1
+cargo test --locked -p cockpit-tools --lib modules::update_checker::tests -- --test-threads=1
+npm run typecheck
+node scripts/run_ts_tests.cjs src/utils/updatePromptPolicy.test.ts tests/updaterDownload.test.ts tests/updaterReleaseNotes.test.ts
 ```
 
-测试检查两个上游协议、域名大小写及端口、缺失标识、其他域名和相似域名，
-并检查供应商 Authorization、客户端凭据隔离及原有诊断头。
+上游原生网关测试检查 Responses / Chat 入口的标识保留、供应商 Authorization、
+客户端凭据与入口代理头过滤。更新测试检查旧设置屏蔽及原有提醒策略。
+实际执行结果与限制见 [本次合并记录](UPSTREAM_MERGE_20261124.md)。
 
 安装后分别在 Codex 菜单选择官方 GPT 与 `agentrouter / deepseek-v4-flash`，
 各发送一条消息验证实际账号和路由配置。离线回归测试不能代替目标电脑上的这一步。

@@ -345,6 +345,10 @@ export const CLAUDE_DESKTOP_GATEWAY_PROVIDER_PRESETS: readonly ClaudeDesktopGate
         labelOverride: 'MiniMax-M3',
         supports1m: true,
       }),
+      createRoute('claude-opus-4-7', 'MiniMax-M3.1-Flash', {
+        labelOverride: 'MiniMax-M3.1-Flash',
+        supports1m: true,
+      }),
       createRoute('claude-haiku-4-5', 'MiniMax-M2.7', {
         labelOverride: 'MiniMax-M2.7',
       }),
@@ -361,6 +365,10 @@ export const CLAUDE_DESKTOP_GATEWAY_PROVIDER_PRESETS: readonly ClaudeDesktopGate
     modelMappings: [
       createRoute('claude-sonnet-4-6', 'MiniMax-M3', {
         labelOverride: 'MiniMax-M3',
+        supports1m: true,
+      }),
+      createRoute('claude-opus-4-7', 'MiniMax-M3.1-Flash', {
+        labelOverride: 'MiniMax-M3.1-Flash',
         supports1m: true,
       }),
       createRoute('claude-haiku-4-5', 'MiniMax-M2.7', {
@@ -725,6 +733,21 @@ export const CLAUDE_DESKTOP_GATEWAY_PROVIDER_PRESETS: readonly ClaudeDesktopGate
     modelMappings: repeatedMappedRoute('zai-org/glm-5.1'),
   },
   {
+    id: 'requesty',
+    name: 'Requesty',
+    baseUrls: ['https://router.requesty.ai'],
+    authScheme: 'bearer',
+    connectionMode: 'local_mapping',
+    website: 'https://www.requesty.ai',
+    apiKeyUrl: 'https://app.requesty.ai/api-keys',
+    modelMappings: roleMappedRoutes(
+      'anthropic/claude-sonnet-5-5',
+      'anthropic/claude-opus-5-5',
+      'anthropic/claude-haiku-5-5',
+      { supports1m: true },
+    ),
+  },
+  {
     id: 'pipellm',
     name: 'PIPELLM',
     baseUrls: ['https://cc-api.pipellm.ai'],
@@ -733,6 +756,51 @@ export const CLAUDE_DESKTOP_GATEWAY_PROVIDER_PRESETS: readonly ClaudeDesktopGate
     website: 'https://code.pipellm.ai',
     apiKeyUrl: 'https://code.pipellm.ai/login?ref=uvw650za',
     modelMappings: directRoutes(),
+  },
+  {
+    id: 'aigrow',
+    name: 'AIGROW',
+    baseUrls: ['https://aigrow.gg'],
+    authScheme: 'bearer',
+    connectionMode: 'local_mapping',
+    website: 'https://aigrow.gg/ai-api',
+    apiKeyUrl: 'https://aigrow.gg/dashboard/api',
+    modelMappings: roleMappedRoutes(
+      'claude-sonnet-5.5',
+      'claude-opus-5.5',
+      'claude-haiku-5.5',
+      { supports1m: true },
+    ),
+  },
+  {
+    id: 'lazu',
+    name: 'Lazu',
+    baseUrls: ['https://api.lazu.ai'],
+    authScheme: 'bearer',
+    connectionMode: 'local_mapping',
+    website: 'https://lazu.ai',
+    apiKeyUrl: 'https://lazu.ai/console/token',
+    modelMappings: roleMappedRoutes(
+      'claude-sonnet-5-5',
+      'claude-opus-5-5',
+      'claude-haiku-5-5',
+      { supports1m: true },
+    ),
+  },
+  {
+    id: 'worldrouter',
+    name: 'WorldRouter',
+    baseUrls: ['https://inference-api.worldrouter.ai'],
+    authScheme: 'bearer',
+    connectionMode: 'local_mapping',
+    website: 'https://www.worldrouter.ai',
+    apiKeyUrl: 'https://www.worldrouter.ai/dashboard/api-keys',
+    modelMappings: roleMappedRoutes(
+      'claude-sonnet-5-5',
+      'claude-opus-5-5',
+      'claude-haiku-5-5',
+      { supports1m: true },
+    ),
   },
 ];
 

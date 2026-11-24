@@ -673,7 +673,7 @@
         assert_eq!(loaded.0, "Production Key");
         assert_eq!(loaded.1, long_error);
         assert!(loaded.1.contains("tail-marker"));
-        assert_eq!(loaded.2, 7);
+        assert_eq!(loaded.2, DEFAULT_MODEL_PRICING_VERSION as i64);
 
         drop(conn);
         let _ = fs::remove_dir_all(dir);
@@ -960,7 +960,7 @@
         insert_local_access_usage_event(&conn, &event).expect("insert request log");
 
         let mut collection = test_local_access_collection(vec!["acc-1".to_string()]);
-        collection.model_pricing_version = 8;
+        collection.model_pricing_version = DEFAULT_MODEL_PRICING_VERSION + 1;
         collection.model_pricings = vec![model_pricing(
             "custom-model",
             None,
@@ -999,7 +999,7 @@
             .expect("read repriced request log");
 
         assert!((loaded.0 - 6.95).abs() < 0.000001);
-        assert_eq!(loaded.1, 8);
+        assert_eq!(loaded.1, collection.model_pricing_version as i64);
         assert_eq!(loaded.2, 3.0);
         assert_eq!(loaded.3, 9.0);
         assert_eq!(loaded.4, Some(0.25));
@@ -1023,8 +1023,8 @@
             token_breakdown: None,
         };
         for (request_id, timestamp, pricing_version) in [
-            ("req-stale", 1_700_000_000_000, 7),
-            ("req-current", 1_700_000_000_001, 8),
+            ("req-stale", 1_700_000_000_000, DEFAULT_MODEL_PRICING_VERSION - 1),
+            ("req-current", 1_700_000_000_001, DEFAULT_MODEL_PRICING_VERSION),
         ] {
             let event = append_usage_event(
                 &mut events,
@@ -1062,17 +1062,19 @@
             insert_local_access_usage_event(&conn, &event).expect("insert request log");
         }
 
+        conn.execute("UPDATE request_logs SET model_pricing_version = ?1 WHERE request_id = ?2", rusqlite::params![DEFAULT_MODEL_PRICING_VERSION - 1, "req-stale"]).unwrap();
+
         let model_ids = vec!["gpt-5.4".to_string()];
         assert_eq!(
-            count_request_logs_for_model_ids(&conn, Some(&model_ids), Some(8))
+            count_request_logs_for_model_ids(&conn, Some(&model_ids), Some(DEFAULT_MODEL_PRICING_VERSION))
                 .expect("count stale rows"),
             1
         );
         let mut cursors = HashMap::from([("gpt-5.4".to_string(), 0_i64)]);
-        let rows = read_request_log_reprice_batch(&conn, &mut cursors, 10, Some(8))
+        let rows = read_request_log_reprice_batch(&conn, &mut cursors, 10, Some(DEFAULT_MODEL_PRICING_VERSION))
             .expect("read stale rows");
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].previous_model_pricing_version, 7);
+        assert_eq!(rows[0].previous_model_pricing_version, DEFAULT_MODEL_PRICING_VERSION - 1);
 
         drop(conn);
         let _ = fs::remove_dir_all(dir);
@@ -1658,6 +1660,34 @@ wire_api = "responses"
                 .and_then(|value| value.as_str()),
             Some("keep-current")
         );
+    }
+
+    #[test]
+    fn takeover_backup_restore_restores_standalone_web_search_capability() {
+        let current = r#"model_provider = "codex_local_access"
+[model_providers.codex_local_access]
+base_url = "http://localhost:14998/v1"
+supports_standalone_web_search = true
+"#;
+        let backup = r#"model_provider = "codex_local_access"
+[model_providers.codex_local_access]
+base_url = "https://relay.example.com/v1"
+"#;
+        for (backup, expected) in [
+            (backup.to_owned(), None),
+            (format!("{backup}supports_standalone_web_search = false\n"), Some(false)),
+        ] {
+            let restored = restore_config_toml_from_takeover_backup(Some(current), Some(&backup))
+                .unwrap()
+                .unwrap()
+                .parse::<toml_edit::Document>()
+                .unwrap();
+            let provider = restored["model_providers"]["codex_local_access"].as_table().unwrap();
+            assert_eq!(
+                provider.get("supports_standalone_web_search").and_then(|item| item.as_bool()),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -2425,23 +2455,77 @@ supports_websockets = false
     }
 
     #[test]
+    fn gpt_6_1_terra_catalog_and_official_pricing() {
+        assert!(super::api_service_supported_codex_model_ids().iter().any(|id| id == "gpt-6.1-terra"));
+        assert_eq!(super::normalize_known_openai_codex_model("codex/gpt-6.1-terra-2026-10-26").as_deref(), Some("gpt-6.1-terra"));
+        for (tokens, tier, expected) in [
+            (272_000, None, (1.0, 0.05, 5.0)),
+            (272_001, None, (2.0, 0.1, 7.5)),
+            (272_001, Some("priority"), (4.0, 0.2, 15.0)),
+            (272_001, Some("flex"), (1.0, 0.05, 3.75)),
+        ] {
+            let usage = UsageCapture { input_tokens: tokens, ..Default::default() };
+            let price = resolve_effective_model_pricing(None, Some("gpt-6.1-terra"), Some(&usage), tier).unwrap();
+            assert_eq!((price.input_usd_per_million, price.cached_input_usd_per_million.unwrap(), price.output_usd_per_million), expected);
+        }
+        let mut breakdown = CodexTokenBreakdown::default();
+        breakdown.schema_version = 2;
+        breakdown.quality = "complete".into();
+        breakdown.input.cache_write_tokens = 100_000;
+        breakdown.input.total_tokens = 100_000;
+        breakdown.total_tokens = 100_000;
+        let usage = UsageCapture { input_tokens: 100_000, total_tokens: 100_000, token_breakdown: Some(breakdown), ..Default::default() };
+        let price = resolve_effective_model_pricing(None, Some("gpt-6.1-terra"), Some(&usage), None).unwrap();
+        assert!((calculate_usage_cost_usd(Some(&usage), Some(&price)) - 0.125).abs() < 1e-10);
+    }
+
+    #[test]
     fn gpt_6_1_sol_does_not_inherit_legacy_model_prices() {
-        use super::{normalize_known_openai_codex_model, price_book_entry_for_model};
+        use super::{normalize_known_openai_codex_model, resolve_base_model_pricing};
         assert_eq!(
             normalize_known_openai_codex_model("codex/gpt-6.1-sol-2026-09-30").as_deref(),
             Some("gpt-6.1-sol")
         );
-        let pricing = price_book_entry_for_model("gpt-6.1-sol").expect("official price");
+        let pricing = resolve_base_model_pricing(None, "gpt-6.1-sol").expect("official price");
         assert_eq!(pricing.model_id, "gpt-6.1-sol");
-        assert_eq!(pricing.standard.input_usd_per_million, 2.0);
-        assert_eq!(pricing.standard.cached_input_usd_per_million, 0.1);
-        assert_eq!(pricing.standard.output_usd_per_million, 10.0);
+        assert_eq!(pricing.input_usd_per_million, 2.0);
+        assert_eq!(pricing.cached_input_usd_per_million, Some(0.1));
+        assert_eq!(pricing.output_usd_per_million, 10.0);
         assert_eq!(
-            price_book_entry_for_model("codex/gpt-6.1-sol")
+            resolve_base_model_pricing(None, "codex/gpt-6.1-sol")
                 .unwrap()
                 .model_id,
             "gpt-6.1-sol"
         );
+    }
+
+    #[test]
+    fn gpt_6_2_official_rates_use_request_date_and_cache_lifetimes() {
+        use super::{calculate_usage_cost_usd, native_usage_capture, resolve_effective_model_pricing_at};
+        let change = 1_803_888_000_000;
+        for (model, standard) in [("team/gpt-6.2-sol-2026-11-17", [2., 0.1, 10.]), ("gpt-6.2-astra", [8., 0.4, 40.])] {
+            let usage = native_usage_capture(&serde_json::json!({
+                "input_tokens": 12_000,
+                "output_tokens": 100,
+                "input_tokens_details": {
+                    "cached_tokens": 4000, "cache_write_tokens": 7000,
+                    "cache_write_tokens_details": {"ttl_30m_tokens": 3000, "ttl_12h_tokens": 4000}
+                }
+            }));
+            for (timestamp, factor) in [(change - 1, 3.0), (change, 6.0)] {
+                let price = resolve_effective_model_pricing_at(None, Some(model), Some(&usage), Some("ultrafast"), timestamp).unwrap();
+                assert_eq!(price.input_usd_per_million, standard[0] * factor);
+                assert_eq!(price.cached_input_usd_per_million, Some(standard[1] * factor));
+                assert_eq!(price.output_usd_per_million, standard[2] * factor);
+                let expected = (standard[0] * (1000. + 3000. * 1.25 + 4000. * 2.5)
+                    + standard[1] * 4000. + standard[2] * 100.) * factor / 1_000_000.;
+                assert!((calculate_usage_cost_usd(Some(&usage), Some(&price)) - expected).abs() < 1e-12);
+            }
+            let long = native_usage_capture(&serde_json::json!({"input_tokens":272001,"output_tokens":1}));
+            let price = resolve_effective_model_pricing_at(None, Some(model), Some(&long), Some("priority"), change).unwrap();
+            assert_eq!(price.input_usd_per_million, standard[0] * 4.);
+            assert_eq!(price.output_usd_per_million, standard[2] * 3.);
+        }
     }
 
     #[test]

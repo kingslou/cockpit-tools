@@ -1,3 +1,4 @@
+import { CodexDeviceRestrictions } from "../components/codex/CodexDeviceRestrictions";
 import { resolveCodexAccountDisplayName } from "../utils/codexAccountDisplayName";
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
@@ -15,16 +16,18 @@ import { buildCodexAccountPresentation } from "../presentation/platformAccountPr
 import { CodexOverviewTabsHeader } from "../components/CodexOverviewTabsHeader";
 import { CodexInstancesContent } from "./CodexInstancesPage";
 import { CodexLaunchPreviewModal } from "../components/codex/CodexLaunchPreviewModal";
+import { AccountFormReadDialog } from "../components/AccountFormReadDialog";
 import { CodexSessionManager } from "../components/codex/CodexSessionManager";
 import { CodexCliLaunchDialog } from "../components/codex/CodexCliLaunchDialog";
 import { CodexWakeupContent } from "../components/codex/CodexWakeupContent";
 import { CodexModelProviderManager } from "../components/codex/CodexModelProviderManager";
-import { isCodexApiKeyAccount, type CodexAccount } from "../types/codex";
+import { getCodexQuotaWindowLabel, isCodexApiKeyAccount, type CodexAccount } from "../types/codex";
 import type { useCodexAccountsPageController } from "./CodexAccountsPage";
 import { CodexOAuthBindingModal } from "./CodexOAuthBindingModal";
 import { CodexAccountsOverviewPanel } from "./CodexAccountsOverviewPanel";
 import { CodexTopLayoutPage } from "../components/codex/CodexTopLayoutPage";
 import { CodexEgressProxyPage } from "../components/codex/CodexEgressProxyPage";
+import { CodexQuotaHistoryPage } from "../components/codex/CodexQuotaHistoryPage";
 import { CODEX_API_SERVICE_PROXY_TARGET, apiServiceProxyAccount } from "../services/codexProxyTargetService";
 import { CodexAccountProxyPreview } from "../components/codex/CodexAccountProxyPreview";
 import { CODEX_OPEN_PROXY_EVENT, canUseCodexAccountProxy } from "../utils/codexAccountProxy";
@@ -50,6 +53,7 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
     batchImportCheckQuota,
     batchImportCounts,
     batchImportError,
+    batchImportMinimumQuota,
     batchImportOpen,
     batchImportPreview,
     batchImportProgress,
@@ -116,11 +120,13 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
     selectReadyBatchImportAccounts,
     setActiveTab,
     setBatchImportOpen,
+    setBatchImportMinimumQuota,
      setBatchImportTagsInput,
      setLaunchPreviewAccount,
      handleLaunchPreviewInstanceChange,
      setLocalAccessLaunchPreviewOpen,
     setManagedProviders,
+    managedProviders, editingApiKeyCredentialsId, closeApiKeyCredentialsModal, apiKeyEditorRead, apiKeyEditorReadError,
     setSelectedTerminal,
     setWakeupPresetManagerSignal,
     sortedAccountsForInstances,
@@ -218,6 +224,11 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
     }
   };
 
+  const cliLaunchAccount = cliLaunchModal?.target === "account"
+    ? accounts.find((entry) => entry.id === cliLaunchModal.accountId)
+    : undefined;
+  const cliLaunchPlan = cliLaunchAccount ? buildCodexAccountPresentation(cliLaunchAccount, t) : null;
+
   return (
     <div
       className={`codex-accounts-page codex-accounts-page--${overviewLayoutMode}`}
@@ -229,6 +240,8 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
         tabs={topLayout.order}
         tabPlacement={topLayout.placement}
       />
+
+      {activeTab === "overview" && <CodexDeviceRestrictions accounts={accounts} maskAccountText={maskAccountText} />}
 
       {storageError && (
         <div className="codex-top-layout-save-error" role="alert">
@@ -251,6 +264,12 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
           maskAccountText(resolveCodexAccountDisplayName(account, t("common.apiKeyAccount")))
         }
         onBack={() => setActiveTab("overview")}
+      />}
+      {activeTab === "quota-history" && <CodexQuotaHistoryPage
+        accounts={accounts}
+        resolveDisplayName={(account) =>
+          maskAccountText(resolveCodexAccountDisplayName(account, t("common.apiKeyAccount")))
+        }
       />}
 
       {batchImportOpen &&
@@ -505,9 +524,10 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
                           className="btn btn-secondary compact"
                           disabled={
                             batchImportBusy ||
-                            batchImportCounts.ready +
-                              batchImportCounts.existing ===
-                              0
+                            !batchImportVisibleItems.some((item) =>
+                              batchImportSelectableIdSet.has(item.itemId) &&
+                              (item.status === "ready" || item.status === "existing"),
+                            )
                           }
                           onClick={selectReadyBatchImportAccounts}
                         >
@@ -526,6 +546,34 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
                         </button>
                       </div>
                     </div>
+
+                    {activeBatchImportCheckQuota && (
+                      <div className="codex-batch-import-tags-row">
+                        <label className="codex-batch-import-tags-label" htmlFor="codex-batch-import-minimum-quota">
+                          {t("codex.batchImport.minimumQuota")}
+                        </label>
+                        <input
+                          id="codex-batch-import-minimum-quota"
+                          className="codex-batch-import-tags-input"
+                          type="number"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={batchImportMinimumQuota || ""}
+                          placeholder="0"
+                          disabled={batchImportBusy}
+                          aria-describedby="codex-batch-import-quota-hint"
+                          onChange={(event) => setBatchImportMinimumQuota(
+                            Math.max(0, Math.min(100, Math.round(event.currentTarget.valueAsNumber || 0))),
+                          )}
+                        />
+                      </div>
+                    )}
+                    {activeBatchImportCheckQuota && (
+                      <small id="codex-batch-import-quota-hint" className="codex-batch-import-quota-hint">
+                        {t("codex.batchImport.minimumQuotaHint")}
+                      </small>
+                    )}
 
                     <div className="codex-batch-import-tags-row">
                       <label
@@ -551,6 +599,9 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
                     </div>
 
                     <div className="codex-batch-import-list">
+                      {batchImportMinimumQuota > 0 && batchImportVisibleItems.length === 0 && (
+                        <div className="codex-batch-import-empty">{t("codex.batchImport.minimumQuotaEmpty")}</div>
+                      )}
                       {[...batchImportVisibleItems].reverse().map((item) => {
                         const selectable = batchImportSelectableIdSet.has(
                           item.itemId,
@@ -579,6 +630,13 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
                               <div className="codex-batch-import-row-meta">
                                 <span>{item.source}</span>
                                 {item.provider && <span>{item.provider}</span>}
+                                {item.quotaWindows?.map(({ kind, percentage, windowMinutes }) => {
+                                  const windowLabel = kind === "relay"
+                                    ? t("codex.quota.monthlyCredits")
+                                    : getCodexQuotaWindowLabel(windowMinutes ?? undefined, kind);
+                                  const label = windowLabel === "Weekly" ? t("codex.quota.weekly") : windowLabel;
+                                  return <span key={kind}>{label} {percentage}%</span>;
+                                })}
                                 {item.status === "ready" && (
                                   <span>
                                     {activeBatchImportCheckQuota
@@ -639,7 +697,7 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
                     className="btn btn-primary"
                     onClick={() => void handleCloseBatchImport()}
                   >
-                    {t("common.shared.close", "关闭")}
+                    {t("common.close", "关闭")}
                   </button>
                 ) : (
                   <>
@@ -659,7 +717,7 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
                           : activeBatchImportCheckQuota
                             ? t("codex.batchImport.cancelScan", "取消扫描")
                             : t("codex.batchImport.cancelParse", "取消解析")
-                        : t("common.shared.close", "关闭")}
+                        : t("common.close", "关闭")}
                     </button>
                     {!batchImportBusy &&
                       batchImportPreview?.status === "cancelled" && (
@@ -905,11 +963,15 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
 
       {cliLaunchModal && (
         <CodexCliLaunchDialog
-          subjectLabel={t("instances.columns.account", "账号")}
+          subjectLabel={t("common.shared.columns.account", "账号")}
           subjectValue={cliLaunchModal.accountLabel}
+          subjectBadge={cliLaunchPlan && <span className={`tier-badge codex-account-plan-badge ${cliLaunchPlan.planClass}`}>
+            {cliLaunchPlan.planLabel}
+          </span>}
           workingDir={{
             value: cliLaunchModal.workingDir,
             error: cliLaunchModal.workingDirError,
+            hint: t("instances.launchDialog.rememberDirectory"),
             onChange: updateCodexCliWorkingDir,
             onBlur: () => {
               if (
@@ -926,11 +988,11 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
           terminal={selectedTerminal}
           terminalOptions={terminalOptions}
           onTerminalChange={setSelectedTerminal}
-          command={cliLaunchModal.terminalCommand}
+          command={cliLaunchModal.launchCommand}
           commandPlaceholder={
             cliLaunchModal.preparing
               ? t("common.loading", "加载中...")
-              : t("codex.cli.selectWorkingDir", "选择 Codex CLI 工作目录")
+              : t("codex.cli.selectWorkingDir")
           }
           preparing={cliLaunchModal.preparing}
           copied={cliLaunchModal.copied}
@@ -938,8 +1000,8 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
           successMessage={cliLaunchModal.executeMessage}
           errorMessage={cliLaunchModal.executeError}
           onClose={closeCliLaunchModal}
-          onCopy={() => void handleCopyCodexCliCommand()}
-          onExecute={() => void handleExecuteCodexCli()}
+          onCopy={handleCopyCodexCliCommand}
+          onExecute={(command) => void handleExecuteCodexCli(command)}
           showCancelButton
         />
       )}
@@ -1019,9 +1081,14 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
 
       {activeTab === "sessions" && <CodexSessionManager />}
 
-      {activeTab === "providers" && (
-        <CodexModelProviderManager
+      {apiKeyEditorRead.status !== 'ready' && <AccountFormReadDialog title={t('common.apiKeyAccount')}
+        status={apiKeyEditorRead.status} error={apiKeyEditorReadError} onRetry={apiKeyEditorRead.retry} onClose={closeApiKeyCredentialsModal} />}
+      {(activeTab === "providers" || editingApiKeyCredentialsId) && <CodexModelProviderManager
           accounts={accounts}
+          active={activeTab === "providers"}
+          initialProviders={managedProviders}
+          editingAccountId={editingApiKeyCredentialsId}
+          onAccountEditorClose={closeApiKeyCredentialsModal}
           onProvidersChanged={setManagedProviders}
           onManageModelPresets={() => {
             setActiveTab("wakeup");
@@ -1032,8 +1099,7 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
           resolveBoundOAuthAccount={resolveBoundOAuthAccount}
           onBindOAuth={handlePreviewBindOAuth}
           onReauthorizeOAuth={handlePreviewReauthorizeOAuth}
-        />
-      )}
+        />}
 
       {activeTab === "wakeup" && (
         <CodexWakeupContent

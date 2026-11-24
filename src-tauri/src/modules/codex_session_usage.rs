@@ -6,14 +6,16 @@
 //!
 //! 数据与官方配额、API 服务 `request_logs` 完全隔离，打开用量面板时才扫描。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
+use chrono::{DateTime, Utc};
+#[cfg(test)]
+use chrono::{Datelike, Local, TimeZone};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -24,7 +26,7 @@ const DEFAULT_INSTANCE_ID: &str = "__default__";
 const DEFAULT_INSTANCE_NAME: &str = "默认实例";
 const DB_FILE_NAME: &str = "codex_session_usage.sqlite";
 const REQUEST_ID_PREFIX: &str = "codex_session:thread-v1";
-const INSERT_BATCH_SIZE: usize = 500;
+const INSERT_BATCH_SIZE: usize = 32;
 
 static SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static REPLAY_CACHE: OnceLock<Mutex<ReplayCaches>> = OnceLock::new();
@@ -82,6 +84,10 @@ pub struct CodexSessionUsageReport {
     pub totals: CodexSessionUsageTotals,
     pub by_model: Vec<CodexSessionUsageBreakdownRow>,
     pub by_instance: Vec<CodexSessionUsageBreakdownRow>,
+    pub by_project: Vec<CodexSessionUsageBreakdownRow>,
+    pub projects_pending: bool,
+    pub model_options: Vec<CodexSessionUsageInstanceOption>,
+    pub project_options: Vec<CodexSessionUsageInstanceOption>,
     pub by_day: Vec<CodexSessionUsageBreakdownRow>,
     pub instances: Vec<CodexSessionUsageInstanceOption>,
     pub from_timestamp: Option<i64>,
@@ -112,9 +118,14 @@ pub struct CodexSessionUsageQuery {
     pub from_timestamp: Option<i64>,
     pub to_timestamp: Option<i64>,
     pub instance_id: Option<String>,
+    pub model: Option<String>,
+    pub project_key: Option<String>,
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub include_projects: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CumulativeTokens {
     input: u64,
     cached_input: u64,
@@ -134,7 +145,7 @@ impl DeltaTokens {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct TokenCountersSignature {
     input: Option<u64>,
     cached_input: Option<u64>,
@@ -143,34 +154,10 @@ struct TokenCountersSignature {
     total: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct TokenUsageSignature {
     total: Option<TokenCountersSignature>,
     last: Option<TokenCountersSignature>,
-}
-
-#[derive(Debug, Clone)]
-struct TimestampedTokenSignature {
-    timestamp: DateTime<Utc>,
-    signature: TokenUsageSignature,
-}
-
-#[derive(Debug, Default)]
-struct ParentTokenTimeline {
-    events: Vec<TimestampedTokenSignature>,
-    has_token_without_timestamp: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ParentFileStamp {
-    modified_nanos: i64,
-    size: u64,
-}
-
-#[derive(Debug)]
-struct CachedParentTimeline {
-    stamp: ParentFileStamp,
-    timeline: ParentTokenTimeline,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,14 +176,15 @@ struct PendingEntry {
 
 #[derive(Debug, Default)]
 struct ReplayCaches {
-    parent_timelines: HashMap<PathBuf, CachedParentTimeline>,
     pending: HashMap<PathBuf, PendingEntry>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum ParentResolution {
     None,
     Parent,
+    Paginated,
+    Continuation,
     Deferred,
 }
 
@@ -212,6 +200,7 @@ struct ParsedTokenEvent {
 
 #[derive(Debug)]
 struct ParsedCodexFile {
+    checkpoint: ParserCheckpoint,
     root_thread_id: Option<String>,
     root_meta_seen: bool,
     root_timestamp: Option<DateTime<Utc>>,
@@ -225,10 +214,18 @@ struct ParsedCodexFile {
 
 #[derive(Debug, Default)]
 struct FileSyncResult {
+    more: bool,
     imported: u32,
     skipped: u32,
     deferred: bool,
 }
+
+include!("codex_session_usage_checkpoint.rs");
+include!("codex_session_usage_rollup.rs");
+include!("codex_session_usage_parent.rs");
+include!("codex_session_usage_rewrite.rs");
+include!("codex_session_usage_projects.rs");
+include!("codex_session_usage_details.rs");
 
 pub fn query_session_usage(
     query: CodexSessionUsageQuery,
@@ -242,8 +239,8 @@ pub fn sync_session_usage(
     query: CodexSessionUsageQuery,
 ) -> Result<CodexSessionUsageSyncResult, String> {
     let _guard = sync_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .try_lock()
+        .map_err(|_| crate::modules::background_maintenance::busy_message())?;
     let store = SessionUsageStore::open_default()?;
     let instances = collect_usage_instances()?;
     let mut result = store.sync(rebuild, &instances)?;
@@ -285,6 +282,14 @@ impl SessionUsageStore {
                 last_size INTEGER NOT NULL,
                 last_line_offset INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS session_parser_checkpoints (
+                file_path TEXT PRIMARY KEY, state TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS session_parent_sync (file_path TEXT PRIMARY KEY,state TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS session_parent_signatures (
+                file_path TEXT NOT NULL,generation INTEGER NOT NULL,line INTEGER NOT NULL,timestamp INTEGER NOT NULL,signature TEXT NOT NULL,
+                UNIQUE(file_path,generation,line));
+            CREATE INDEX IF NOT EXISTS idx_parent_signature ON session_parent_signatures(file_path,generation,signature,line);
             CREATE TABLE IF NOT EXISTS session_usage_events (
                 request_id TEXT PRIMARY KEY,
                 instance_id TEXT NOT NULL,
@@ -312,6 +317,17 @@ impl SessionUsageStore {
             ",
         )
         .map_err(|error| format!("初始化会话用量库失败: {error}"))?;
+        SESSION_USAGE_ROLLUP
+            .ensure(&conn)
+            .map_err(|e| e.to_string())?;
+        ensure_rewrite_schema(&conn)?;
+        ensure_usage_projects(&conn)?;
+        #[cfg(not(test))]
+        if !usage_projects_complete(&conn) {
+            schedule_usage_projects(self.db_path.clone());
+        }
+        #[cfg(not(test))]
+        schedule_session_rollup_backfill(self.db_path.clone());
         Ok(conn)
     }
 
@@ -326,6 +342,11 @@ impl SessionUsageStore {
                 "
                 DELETE FROM session_usage_events;
                 DELETE FROM session_log_sync;
+                DELETE FROM session_parser_checkpoints;
+                DELETE FROM session_parent_sync;
+                DELETE FROM session_parent_signatures;
+                DELETE FROM session_rewrite_state;
+                DELETE FROM session_rewrite_events;
                 DELETE FROM session_usage_meta;
                 ",
             )
@@ -347,29 +368,59 @@ impl SessionUsageStore {
             result.files_scanned = result.files_scanned.saturating_add(files.len() as u32);
 
             for file_path in &files {
-                match sync_single_file(&mut conn, instance, file_path, &rollout_index, &mut cursors)
-                {
-                    Ok(file_result) => {
-                        result.imported = result.imported.saturating_add(file_result.imported);
-                        result.skipped = result.skipped.saturating_add(file_result.skipped);
-                        if file_result.imported > 0 || file_result.skipped > 0 {
-                            result.files_changed = result.files_changed.saturating_add(1);
+                let mut file_changed = false;
+                let mut reader = UsageReaderCache::default();
+                let mut parent_reader = UsageReaderCache::default();
+                loop {
+                    if crate::modules::app_lifecycle::is_shutdown_started() {
+                        return Ok(result);
+                    }
+                    let Some(resource) = crate::modules::background_maintenance::try_resource()
+                    else {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        continue;
+                    };
+                    let file_result = sync_single_file(
+                        &mut conn,
+                        instance,
+                        file_path,
+                        &rollout_index,
+                        &mut cursors,
+                        &mut reader,
+                        &mut parent_reader,
+                    );
+                    drop(resource);
+                    match file_result {
+                        Ok(file_result) => {
+                            result.imported = result.imported.saturating_add(file_result.imported);
+                            result.skipped = result.skipped.saturating_add(file_result.skipped);
+                            if !file_changed
+                                && (file_result.imported > 0 || file_result.skipped > 0)
+                            {
+                                result.files_changed = result.files_changed.saturating_add(1);
+                                file_changed = true;
+                            }
+                            if file_result.deferred {
+                                result.deferred_files = result.deferred_files.saturating_add(1);
+                            }
+                            if file_result.more {
+                                std::thread::sleep(std::time::Duration::from_millis(150));
+                                continue;
+                            }
                         }
-                        if file_result.deferred {
-                            result.deferred_files = result.deferred_files.saturating_add(1);
+                        Err(error) => {
+                            tracing::warn!(
+                                "[CODEX-SESSION-USAGE] 解析失败 {}: {error}",
+                                file_path.display()
+                            );
+                            if result.errors.len() < 20 {
+                                result
+                                    .errors
+                                    .push(format!("{}: {error}", file_path.display()));
+                            }
                         }
                     }
-                    Err(error) => {
-                        tracing::warn!(
-                            "[CODEX-SESSION-USAGE] 解析失败 {}: {error}",
-                            file_path.display()
-                        );
-                        if result.errors.len() < 20 {
-                            result
-                                .errors
-                                .push(format!("{}: {error}", file_path.display()));
-                        }
-                    }
+                    break;
                 }
             }
         }
@@ -386,41 +437,68 @@ impl SessionUsageStore {
 
     fn query(&self, query: &CodexSessionUsageQuery) -> Result<CodexSessionUsageReport, String> {
         let conn = self.open_conn()?;
+        conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+        let (from, to) = (
+            query.from_timestamp.unwrap_or(0),
+            query.to_timestamp.unwrap_or(i64::MAX / 2),
+        );
+        let rollup_source = session_report_source(&conn, from, to);
+        let source = if query.session_id.is_some() {
+            format!("SELECT *, 1 AS request_count FROM ({})", usage_detail_source())
+        } else {
+            rollup_source.clone()
+        };
+        let source = if query.include_projects || query.project_key.is_some() {
+            format!(
+                "SELECT u.*, p.project_key, COALESCE(p.project_path,'') AS project_path
+                 FROM ({source}) u LEFT JOIN session_usage_projects p USING(file_path)"
+            )
+        } else {
+            source
+        };
+        conn.execute_batch(&format!("CREATE TEMP VIEW session_usage_report AS {source}"))
+            .map_err(|e| e.to_string())?;
+
+        let projects_complete = usage_projects_complete(&conn);
+        let (where_sql, params) = usage_filters(query, projects_complete);
         let instance_names = current_instance_names();
-        let instance_filter = query
-            .instance_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-
-        let mut where_sql = String::from("WHERE 1 = 1");
-        let mut params: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(from) = query.from_timestamp {
-            where_sql.push_str(" AND timestamp >= ?");
-            params.push(rusqlite::types::Value::Integer(from));
-        }
-        if let Some(to) = query.to_timestamp {
-            where_sql.push_str(" AND timestamp <= ?");
-            params.push(rusqlite::types::Value::Integer(to));
-        }
-        if let Some(instance_id) = instance_filter {
-            where_sql.push_str(" AND instance_id = ?");
-            params.push(rusqlite::types::Value::Text(instance_id.to_string()));
-        }
-
         let totals = query_totals(&conn, &where_sql, &params)?;
-        let by_model = query_breakdown(&conn, &where_sql, &params, "model", None, &instance_names)?;
+        let mut by_model =
+            query_breakdown(&conn, &where_sql, &params, "model", None, &instance_names)?;
+        for row in &mut by_model {
+            row.estimated_cost_usd = known_usage_cost(&row.key, row);
+        }
         let by_instance = query_breakdown(
-            &conn,
-            &where_sql,
-            &params,
-            "instance_id",
-            Some("instance_name"),
-            &instance_names,
+            &conn, &where_sql, &params, "instance_id", Some("instance_name"), &instance_names,
         )?;
+        let (by_instance, by_project) = if query.include_projects {
+            let by_project = query_breakdown(
+                &conn, &where_sql, &params, USAGE_PROJECT_GROUP, Some("project_path"), &instance_names,
+            )?;
+            (
+                price_usage_groups(&conn, &where_sql, &params, "instance_id", by_instance)?,
+                price_usage_groups(&conn, &where_sql, &params, USAGE_PROJECT_GROUP, by_project)?,
+            )
+        } else {
+            (by_instance, Vec::new())
+        };
+        // Keep every model/project choice available within the selected time and instance.
+        let has_dimension_filter =
+            query.model.is_some() || query.project_key.is_some() || query.session_id.is_some();
+        let (model_options, project_options) = if query.include_projects && has_dimension_filter {
+            let scope = CodexSessionUsageQuery {
+                model: None,
+                project_key: None,
+                session_id: None,
+                ..query.clone()
+            };
+            usage_filter_options(&conn, &scope, &rollup_source)?
+        } else {
+            (usage_options(&by_model), usage_options(&by_project))
+        };
         let mut by_day = query_day_breakdown(&conn, &where_sql, &params)?;
         by_day.sort_by(|left, right| right.key.cmp(&left.key));
-        let estimated_cost_usd = estimate_usage_cost_usd(&by_model);
+        let estimated_cost_usd = by_model.iter().filter_map(|row| row.estimated_cost_usd).sum();
         let totals = CodexSessionUsageTotals {
             estimated_cost_usd,
             ..totals
@@ -433,9 +511,14 @@ impl SessionUsageStore {
             .unwrap_or(0)
             .max(0) as u64;
         let event_count = conn
-            .query_row("SELECT COUNT(*) FROM session_usage_events", [], |row| {
-                row.get::<_, i64>(0)
-            })
+            .query_row(
+                &format!(
+                    "SELECT COALESCE(SUM(request_count),0) FROM ({})",
+                    session_report_source(&conn, 0, i64::MAX / 2)
+                ),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
             .unwrap_or(0)
             .max(0) as u64;
 
@@ -443,6 +526,10 @@ impl SessionUsageStore {
             totals,
             by_model,
             by_instance,
+            by_project,
+            projects_pending: query.include_projects && !projects_complete,
+            model_options,
+            project_options,
             by_day,
             instances: collect_usage_instances()
                 .unwrap_or_default()
@@ -506,17 +593,30 @@ fn collect_codex_session_files(codex_dir: &Path) -> Vec<PathBuf> {
     if sessions_dir.is_dir() {
         collect_jsonl_recursive(&sessions_dir, &mut files, 0, 3);
     }
+    let active_names: HashSet<_> = files
+        .iter()
+        .filter_map(|path| {
+            logical_rollout_path(path)
+                .file_name()
+                .map(ToOwned::to_owned)
+        })
+        .collect();
     let archived_dir = codex_dir.join("archived_sessions");
     if archived_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(&archived_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if is_rollout_path(&path) {
+                if is_rollout_path(&path)
+                    && !logical_rollout_path(&path)
+                        .file_name()
+                        .is_some_and(|name| active_names.contains(name))
+                {
                     files.push(path);
                 }
             }
         }
     }
+    files.retain(|path| !is_compressed_rollout(path) || !logical_rollout_path(path).is_file());
     files.sort();
     files
 }
@@ -542,18 +642,55 @@ fn is_rollout_path(path: &Path) -> bool {
 }
 
 fn is_rollout_filename(file_name: &str) -> bool {
-    if !file_name.starts_with("rollout-") || !file_name.ends_with(".jsonl") {
+    let Some(stem) = rollout_filename_stem(file_name) else {
         return false;
-    }
-    let stem = file_name.trim_end_matches(".jsonl");
+    };
     stem.get(stem.len().saturating_sub(36)..)
         .is_some_and(|candidate| uuid::Uuid::parse_str(candidate).is_ok())
 }
 
+fn is_compressed_rollout(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "zst")
+}
+
+fn logical_rollout_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if is_compressed_rollout(path) {
+        std::borrow::Cow::Owned(path.with_extension(""))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
+fn rollout_filename_stem(file_name: &str) -> Option<&str> {
+    file_name.strip_prefix("rollout-")?;
+    file_name
+        .strip_suffix(".jsonl")
+        .or_else(|| file_name.strip_suffix(".jsonl.zst"))
+}
+
 fn thread_id_from_filename(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?;
+    let stem = rollout_filename_stem(path.file_name()?.to_str()?)?;
     let candidate = stem.get(stem.len().checked_sub(36)?..)?;
     uuid::Uuid::parse_str(candidate)
+        .ok()
+        .map(|value| value.hyphenated().to_string())
+}
+
+// Continuation/branch rollouts are named `...-<root-uuid>_<leaf-uuid>.jsonl`, so the stem
+// carries two UUIDs joined by `_`. `thread_id_from_filename` returns the trailing leaf,
+// while `session_meta.id` is the root before `_`. Returns that root id so such files can be
+// treated as forks of the root (issue #2897), or None for a plain single-uuid rollout.
+fn continuation_root_thread_id(file_path: &Path) -> Option<String> {
+    const UUID_LEN: usize = 36;
+    let stem = rollout_filename_stem(file_path.file_name()?.to_str()?)?;
+    let leaf_start = stem.len().checked_sub(UUID_LEN)?;
+    uuid::Uuid::parse_str(stem.get(leaf_start..)?).ok()?;
+    let sep = leaf_start.checked_sub(1)?;
+    if stem.get(sep..leaf_start)? != "_" {
+        return None;
+    }
+    let root_start = sep.checked_sub(UUID_LEN)?;
+    uuid::Uuid::parse_str(stem.get(root_start..sep)?)
         .ok()
         .map(|value| value.hyphenated().to_string())
 }
@@ -600,29 +737,45 @@ fn load_cursors(conn: &Connection) -> Result<HashMap<String, (i64, i64, i64)>, S
 }
 
 fn inherit_archived_cursor(
+    conn: &Connection,
     file_path: &Path,
     cursors: &HashMap<String, (i64, i64, i64)>,
-) -> Option<(i64, i64, i64)> {
+) -> Result<Option<(i64, i64, i64)>, String> {
     if file_path
         .parent()
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
         != Some("archived_sessions")
     {
-        return None;
+        return Ok(None);
     }
-    let file_name = file_path.file_name()?.to_str()?;
+    let Some(file_name) = file_path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
     let slash_suffix = format!("/{file_name}");
     let backslash_suffix = format!("\\{file_name}");
-    cursors
+    let Some((prior_path, &prior_cursor)) = cursors
         .iter()
         .filter(|(path, _)| {
             path.as_str() != file_path.to_string_lossy().as_ref()
                 && (path.ends_with(&slash_suffix) || path.ends_with(&backslash_suffix))
         })
-        .map(|(_, &(modified, size, offset))| (offset, modified, size))
-        .max()
-        .map(|(offset, modified, size)| (modified, size, offset))
+        .max_by_key(|(_, (modified, size, offset))| (*offset, *modified, *size))
+    else {
+        return Ok(None);
+    };
+    let prior_checkpoint: Option<String> = conn
+        .query_row(
+            "SELECT state FROM session_parser_checkpoints WHERE file_path=?1",
+            [prior_path],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let compressed = prior_checkpoint
+        .and_then(|state| serde_json::from_str::<ParserCheckpoint>(&state).ok())
+        .is_some_and(|checkpoint| checkpoint.compressed);
+    Ok((!compressed).then_some(prior_cursor))
 }
 
 fn sync_single_file(
@@ -631,20 +784,46 @@ fn sync_single_file(
     file_path: &Path,
     rollout_index: &RolloutIndex,
     cursors: &mut HashMap<String, (i64, i64, i64)>,
+    reader: &mut UsageReaderCache,
+    parent_reader: &mut UsageReaderCache,
 ) -> Result<FileSyncResult, String> {
-    let file_path_str = file_path.to_string_lossy().to_string();
+    let logical_path = logical_rollout_path(file_path);
+    let file_path_str = logical_path.to_string_lossy().into_owned();
+    let compressed = is_compressed_rollout(file_path);
     let metadata =
         fs::metadata(file_path).map_err(|error| format!("无法读取文件元数据: {error}"))?;
     let file_modified = metadata_modified_nanos(&metadata);
     let file_size = metadata.len();
 
-    let (last_modified, last_size, last_offset) = cursors
-        .get(&file_path_str)
-        .copied()
-        .or_else(|| inherit_archived_cursor(file_path, cursors))
-        .unwrap_or((0, 0, 0));
+    let (last_modified, last_size, last_offset) = match cursors.get(&file_path_str) {
+        Some(cursor) => *cursor,
+        // A compressed rollout moved to the archive must replay from zero
+        // and deduplicate by ID because the cursor uses different offsets.
+        None if compressed => (0, 0, 0),
+        None => inherit_archived_cursor(conn, file_path, cursors)?.unwrap_or((0, 0, 0)),
+    };
 
-    if file_size >= last_size.max(0) as u64 && file_modified <= last_modified && last_offset > 0 {
+    let checkpoint = if last_modified > 0
+        && file_modified != last_modified
+        && file_size == last_size.max(0) as u64
+    {
+        None
+    } else {
+        load_parser_checkpoint(conn, file_path, file_size, last_size)?
+    };
+    let checkpoint_exists = checkpoint.is_some()
+        || conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_parser_checkpoints WHERE file_path=?1)",
+                [&file_path_str],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())?;
+    if file_size >= last_size.max(0) as u64
+        && file_modified <= last_modified
+        && last_offset > 0
+        && (checkpoint.as_ref().is_some_and(|c| c.complete) || (!compressed && !checkpoint_exists))
+    {
         return Ok(FileSyncResult::default());
     }
 
@@ -672,26 +851,70 @@ fn sync_single_file(
         }
     }
 
-    if file_size < last_size.max(0) as u64 {
-        conn.execute(
-            "DELETE FROM session_usage_events WHERE file_path = ?1",
-            params![file_path_str],
-        )
-        .map_err(|error| format!("清理已重写会话用量失败: {error}"))?;
+    let prior_offset = checkpoint.as_ref().map(|c| c.byte_offset).unwrap_or(0);
+    let rewrite =
+        file_size < last_size.max(0) as u64 || (checkpoint.is_none() && checkpoint_exists);
+    let last_offset = if rewrite || (compressed && checkpoint.is_none()) {
+        0
+    } else {
+        last_offset
+    };
+    if rewrite && !prepare_rewrite_batch(conn, &file_path_str)? {
+        return Ok(FileSyncResult {
+            more: true,
+            ..Default::default()
+        });
     }
-
-    let parsed = parse_codex_file(file_path, thread_id_from_filename(file_path))?;
+    let mut parsed = parse_codex_file_batch(
+        file_path,
+        thread_id_from_filename(file_path),
+        checkpoint,
+        reader,
+    )?;
+    let more = !parsed.checkpoint.complete && parsed.checkpoint.byte_offset > prior_offset;
+    let cursor_modified = if parsed.checkpoint.complete {
+        file_modified
+    } else {
+        0
+    };
+    let project = if parsed.checkpoint.complete || (!rewrite && prior_offset == 0) {
+        rollout_usage_project(file_path)
+            .map_err(|error| {
+                tracing::warn!("[CODEX-SESSION-USAGE] 项目元数据读取失败 {}: {error}", file_path.display());
+            })
+            .ok()
+    } else {
+        None
+    };
     if !parsed.has_billable_tokens {
-        upsert_cursor(
-            conn,
-            cursors,
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        upsert_cursor_on_conn(
+            &tx,
             &file_path_str,
             &instance.id,
-            file_modified,
+            cursor_modified,
             file_size,
             parsed.line_offset,
         )?;
-        return Ok(FileSyncResult::default());
+        save_parser_checkpoint(&tx, &logical_path, &parsed.checkpoint)?;
+        if let Some(project) = &project {
+            save_usage_project(
+                &tx,
+                &file_path_str,
+                parsed.root_thread_id.as_deref().unwrap_or(""),
+                Some(project),
+            )?;
+        }
+        publish_rewrite(&tx, &file_path_str, parsed.checkpoint.complete)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        cursors.insert(
+            file_path_str,
+            (cursor_modified, file_size as i64, parsed.line_offset),
+        );
+        return Ok(FileSyncResult {
+            more,
+            ..FileSyncResult::default()
+        });
     }
 
     let Some(root_thread_id) = parsed.root_thread_id.as_deref() else {
@@ -711,64 +934,115 @@ fn sync_single_file(
         ));
     }
 
-    let replay_prefix = match parsed.parent {
-        ParentResolution::None => 0,
-        ParentResolution::Deferred => {
-            return Ok(mark_deferred(
-                file_path,
-                file_modified,
-                file_size,
-                PendingReason::Stable(
-                    parsed
-                        .deferred_reason
-                        .unwrap_or_else(|| "分叉会话元数据不完整".to_string()),
-                ),
-            ));
-        }
-        ParentResolution::Parent => {
-            let Some(parent_id) = parsed.parent_id.as_deref() else {
-                return Ok(mark_deferred(
-                    file_path,
-                    file_modified,
-                    file_size,
-                    PendingReason::Stable("分叉会话缺少父会话 ID".to_string()),
-                ));
-            };
-            let Some(cutoff) = parsed.root_timestamp else {
+    let replay_prefix = if parsed.checkpoint.replay_closed {
+        0
+    } else {
+        match parsed.parent {
+            ParentResolution::None | ParentResolution::Paginated => 0,
+            ParentResolution::Deferred => {
                 return Ok(mark_deferred(
                     file_path,
                     file_modified,
                     file_size,
                     PendingReason::Stable(
-                        "parented rollout 的 root meta 缺少有效 timestamp".to_string(),
+                        parsed
+                            .deferred_reason
+                            .unwrap_or_else(|| "分叉会话元数据不完整".to_string()),
                     ),
                 ));
-            };
-            match resolve_parent_signatures(parent_id, cutoff, rollout_index) {
-                Ok(signatures) => matching_replay_prefix(&parsed.token_events, &signatures),
-                Err(reason) => {
-                    let pending_reason = if rollout_index.contains_key(parent_id) {
-                        PendingReason::Retryable(reason)
-                    } else {
-                        PendingReason::MissingParent(parent_id.to_string())
-                    };
+            }
+            ParentResolution::Parent => {
+                let Some(parent_id) = parsed.parent_id.as_deref() else {
                     return Ok(mark_deferred(
                         file_path,
                         file_modified,
                         file_size,
-                        pending_reason,
+                        PendingReason::Stable("分叉会话缺少父会话 ID".to_string()),
                     ));
+                };
+                let Some(cutoff) = parsed.root_timestamp else {
+                    return Ok(mark_deferred(
+                        file_path,
+                        file_modified,
+                        file_size,
+                        PendingReason::Stable(
+                            "parented rollout 的 root meta 缺少有效 timestamp".to_string(),
+                        ),
+                    ));
+                };
+                match resolve_parent_replay(
+                    conn,
+                    parent_id,
+                    cutoff,
+                    rollout_index,
+                    &parsed.token_events,
+                    &mut parsed.checkpoint,
+                    parent_reader,
+                ) {
+                    Ok(ParentReplay::Pending) => {
+                        return Ok(FileSyncResult {
+                            more: true,
+                            ..Default::default()
+                        })
+                    }
+                    Ok(ParentReplay::Matched(count)) => count,
+                    Err(reason) => {
+                        let pending_reason = if rollout_index.contains_key(parent_id) {
+                            PendingReason::Retryable(reason)
+                        } else {
+                            PendingReason::MissingParent(parent_id.to_string())
+                        };
+                        return Ok(mark_deferred(
+                            file_path,
+                            file_modified,
+                            file_size,
+                            pending_reason,
+                        ));
+                    }
+                }
+            }
+            ParentResolution::Continuation => {
+                // Continuation/branch rollout `...-<root-uuid>_<leaf-uuid>.jsonl`: the parent is
+                // only used to skip replayed context. If the root rollout is unavailable, count
+                // every event rather than dropping the file.
+                match (parsed.parent_id.as_deref(), parsed.root_timestamp) {
+                    (Some(parent_id), Some(cutoff)) => {
+                        match resolve_parent_replay(
+                            conn,
+                            parent_id,
+                            cutoff,
+                            rollout_index,
+                            &parsed.token_events,
+                            &mut parsed.checkpoint,
+                            parent_reader,
+                        ) {
+                            Ok(ParentReplay::Pending) => {
+                                return Ok(FileSyncResult {
+                                    more: true,
+                                    ..Default::default()
+                                })
+                            }
+                            Ok(ParentReplay::Matched(count)) => count,
+                            Err(_) => 0,
+                        }
+                    }
+                    _ => 0,
                 }
             }
         }
     };
+    parsed.checkpoint.replay_closed |= matches!(parsed.parent, ParentResolution::None | ParentResolution::Paginated)
+        || replay_prefix < parsed.token_events.len();
 
     if let Ok(mut caches) = replay_caches().lock() {
         caches.pending.remove(file_path);
     }
 
     let mut to_insert = Vec::new();
-    let mut result = FileSyncResult::default();
+    let mut result = FileSyncResult {
+        more,
+        ..FileSyncResult::default()
+    };
     for (token_offset, event) in parsed.token_events.iter().enumerate() {
         let Some(event_index) = event.event_index else {
             continue;
@@ -785,7 +1059,7 @@ fn sync_single_file(
         to_insert.push((event, event_index));
     }
 
-    if !to_insert.is_empty() {
+    {
         let tx = conn
             .unchecked_transaction()
             .map_err(|error| format!("开启会话用量写入事务失败: {error}"))?;
@@ -827,26 +1101,19 @@ fn sync_single_file(
             &tx,
             &file_path_str,
             &instance.id,
-            file_modified,
+            cursor_modified,
             file_size,
             parsed.line_offset,
         )?;
+        save_parser_checkpoint(&tx, &logical_path, &parsed.checkpoint)?;
+        save_usage_project(&tx, &file_path_str, &root_thread_id, project.as_ref())?;
+        publish_rewrite(&tx, &file_path_str, parsed.checkpoint.complete)?;
         tx.commit()
             .map_err(|error| format!("提交会话用量写入失败: {error}"))?;
         cursors.insert(
             file_path_str,
-            (file_modified, file_size as i64, parsed.line_offset),
+            (cursor_modified, file_size as i64, parsed.line_offset),
         );
-    } else {
-        upsert_cursor(
-            conn,
-            cursors,
-            &file_path_str,
-            &instance.id,
-            file_modified,
-            file_size,
-            parsed.line_offset,
-        )?;
     }
 
     Ok(result)
@@ -909,31 +1176,74 @@ fn upsert_cursor_on_conn(
     Ok(())
 }
 
+#[cfg(test)]
 fn parse_codex_file(
     file_path: &Path,
     root_thread_id: Option<String>,
 ) -> Result<ParsedCodexFile, String> {
-    let file = File::open(file_path).map_err(|error| format!("无法打开文件: {error}"))?;
-    let reader = BufReader::new(file);
-    let mut root_meta_seen = false;
-    let mut root_timestamp = None;
-    let mut parent = ParentResolution::None;
-    let mut parent_id = None;
-    let mut deferred_reason = None;
-    let mut current_model = "unknown".to_string();
-    let mut total_high_water = None;
-    let mut last_signature_by_source: HashMap<Option<String>, TokenUsageSignature> = HashMap::new();
-    let mut previous_token_signature = None;
-    let mut event_index = 0u32;
-    let mut token_events = Vec::new();
-    let mut line_offset = 0i64;
-    let mut has_billable_tokens = false;
+    let mut reader = UsageReaderCache::default();
+    let mut parsed = parse_codex_file_batch(file_path, root_thread_id.clone(), None, &mut reader)?;
+    while !parsed.checkpoint.complete {
+        let next = parse_codex_file_batch(
+            file_path,
+            root_thread_id.clone(),
+            Some(parsed.checkpoint.clone()),
+            &mut reader,
+        )?;
+        if next.checkpoint.byte_offset == parsed.checkpoint.byte_offset {
+            break;
+        }
+        parsed.token_events.extend(next.token_events);
+        parsed.line_offset = next.line_offset;
+        parsed.has_billable_tokens = next.has_billable_tokens;
+        parsed.checkpoint = next.checkpoint;
+    }
+    Ok(parsed)
+}
 
-    for line_result in reader.lines() {
-        line_offset += 1;
-        let Ok(line) = line_result else {
-            continue;
+fn parse_codex_file_batch(
+    file_path: &Path,
+    root_thread_id: Option<String>,
+    checkpoint: Option<ParserCheckpoint>,
+    cache: &mut UsageReaderCache,
+) -> Result<ParsedCodexFile, String> {
+    let previous = checkpoint.unwrap_or_default();
+    let compressed = is_compressed_rollout(file_path);
+    let reader = cache.at(file_path, previous.byte_offset)?;
+    let mut root_meta_seen = previous.root_meta_seen;
+    let mut root_timestamp = previous.root_timestamp;
+    let mut parent = previous.parent;
+    let mut parent_id = previous.parent_id.clone();
+    let mut deferred_reason = previous.deferred_reason.clone();
+    let mut current_model = previous.current_model.clone();
+    let mut total_high_water = previous.total_high_water.clone();
+    let mut last_signature_by_source: HashMap<Option<String>, TokenUsageSignature> =
+        previous.signatures.iter().cloned().collect();
+    let mut previous_token_signature = previous.previous_token_signature.clone();
+    let mut event_index = previous.event_index;
+    let mut token_events = Vec::new();
+    let mut line_offset = previous.line_offset;
+    let mut has_billable_tokens = previous.has_billable_tokens;
+    let mut discard_line = previous.discard_line;
+    let started = std::time::Instant::now();
+    let (byte_offset, complete) = loop {
+        let position = reader.offset;
+        if line_offset > previous.line_offset
+            && (position.saturating_sub(previous.byte_offset)
+                >= crate::modules::background_maintenance::BATCH_BYTES
+                || token_events.len() >= INSERT_BATCH_SIZE
+                || started.elapsed() >= crate::modules::background_maintenance::BATCH_TIME)
+        {
+            break (position, reader.at_eof()?);
+        }
+        let Some(line) = read_usage_line(reader, &mut discard_line)? else {
+            break (position, true);
         };
+        // A plain rollout can grow, so retry its unterminated line later.
+        if !compressed && !line.ends_with('\n') && !line.is_empty() {
+            break (position, false);
+        }
+        line_offset += 1;
         if line.trim().is_empty() {
             continue;
         }
@@ -968,7 +1278,18 @@ fn parse_codex_file(
                             deferred_reason =
                                 Some("parent_thread_id 与 root_thread_id 相同".to_string());
                         } else {
-                            parent = ParentResolution::Parent;
+                            let base = &payload["history_base"];
+                            let first_ordinal = value["ordinal"].as_u64();
+                            parent = if payload["history_mode"] == "paginated"
+                                && base["thread_id"] == parent_thread_id
+                                && base["end_byte_offset"].as_u64().is_some()
+                                && first_ordinal.is_some_and(|start| base["end_ordinal_exclusive"].as_u64() == Some(start))
+                            {
+                                // Parent history is referenced by byte/ordinal, not copied into this file.
+                                ParentResolution::Paginated
+                            } else {
+                                ParentResolution::Parent
+                            };
                             parent_id = Some(parent_thread_id);
                         }
                     }
@@ -986,10 +1307,24 @@ fn parse_codex_file(
                 );
                 if let (Some(filename_id), Some(meta_id)) = (&root_thread_id, meta_thread_id) {
                     if filename_id != &meta_id {
-                        parent = ParentResolution::Deferred;
-                        deferred_reason = Some(format!(
-                            "文件名线程 ID ({filename_id}) 与 root meta ID ({meta_id}) 不一致"
-                        ));
+                        // The trailing leaf UUID (root_thread_id) differs from the meta id. For
+                        // the continuation/branch form `...-<root-uuid>_<leaf-uuid>.jsonl` the meta
+                        // id is the root before `_`; treat it as a fork of the root so replayed
+                        // parent context is skipped and only new turns are counted, instead of
+                        // dropping the whole rollout (issue #2897).
+                        let continuation_root = continuation_root_thread_id(file_path)
+                            .filter(|root_uuid| *root_uuid == meta_id);
+                        if let Some(root_uuid) = continuation_root {
+                            if matches!(parent, ParentResolution::None) {
+                                parent = ParentResolution::Continuation;
+                                parent_id = Some(root_uuid);
+                            }
+                        } else {
+                            parent = ParentResolution::Deferred;
+                            deferred_reason = Some(format!(
+                                "文件名线程 ID ({filename_id}) 与 root meta ID ({meta_id}) 不一致"
+                            ));
+                        }
                     }
                 }
             }
@@ -1041,6 +1376,11 @@ fn parse_codex_file(
                     && (last_signature_by_source.get(&snapshot_source) == Some(&signature)
                         || previous_token_signature.as_ref() == Some(&signature));
                 if has_total_snapshot {
+                    if !last_signature_by_source.contains_key(&snapshot_source)
+                        && last_signature_by_source.len() >= 1024
+                    {
+                        return Err("usage snapshot source count exceeds checkpoint budget".into());
+                    }
                     last_signature_by_source.insert(snapshot_source, signature.clone());
                 }
                 previous_token_signature = Some(signature.clone());
@@ -1054,7 +1394,13 @@ fn parse_codex_file(
                         output: last.output,
                     }
                 } else if let Some(total) = total.as_ref() {
-                    compute_delta(&total_high_water, total)
+                    if parent == ParentResolution::Paginated && total_high_water.is_none() {
+                        // The first cumulative snapshot also includes the ancestor's usage.
+                        // Without a per-turn counter it can only establish a baseline.
+                        DeltaTokens::default()
+                    } else {
+                        compute_delta(&total_high_water, total)
+                    }
                 } else {
                     continue;
                 };
@@ -1088,9 +1434,31 @@ fn parse_codex_file(
             }
             _ => {}
         }
-    }
-
+    };
+    let checkpoint = ParserCheckpoint {
+        version: PARSER_VERSION,
+        byte_offset,
+        line_offset,
+        root_meta_seen,
+        root_timestamp,
+        parent,
+        parent_id: parent_id.clone(),
+        deferred_reason: deferred_reason.clone(),
+        current_model,
+        total_high_water,
+        signatures: last_signature_by_source.into_iter().collect(),
+        previous_token_signature,
+        event_index,
+        has_billable_tokens,
+        replay_matched: previous.replay_matched,
+        replay_closed: previous.replay_closed,
+        anchor: checkpoint_anchor(file_path, byte_offset)?,
+        complete,
+        discard_line,
+        compressed,
+    };
     Ok(ParsedCodexFile {
+        checkpoint,
         root_thread_id,
         root_meta_seen,
         root_timestamp,
@@ -1125,145 +1493,6 @@ fn explicit_parent_from_meta(payload: &JsonValue) -> Result<Option<String>, Stri
     uuid::Uuid::parse_str(&parent)
         .map(|value| Some(value.hyphenated().to_string()))
         .map_err(|_| format!("显式 parent_thread_id 不是有效 UUID: {parent}"))
-}
-
-fn resolve_parent_signatures(
-    parent_id: &str,
-    cutoff: DateTime<Utc>,
-    rollout_index: &RolloutIndex,
-) -> Result<Vec<TokenUsageSignature>, String> {
-    let Some(candidates) = rollout_index.get(parent_id) else {
-        return Err(format!("找不到父 rollout: {parent_id}"));
-    };
-    let mut snapshots = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        snapshots.push(parent_signatures_before(candidate, cutoff)?);
-    }
-    let Some(first) = snapshots.first() else {
-        return Err(format!("找不到父 rollout: {parent_id}"));
-    };
-    if snapshots.iter().skip(1).any(|snapshot| snapshot != first) {
-        return Err(format!(
-            "父 rollout UUID {parent_id} 对应多个内容不一致的文件"
-        ));
-    }
-    Ok(first.clone())
-}
-
-fn parent_signatures_before(
-    parent_path: &Path,
-    cutoff: DateTime<Utc>,
-) -> Result<Vec<TokenUsageSignature>, String> {
-    let metadata = fs::metadata(parent_path)
-        .map_err(|error| format!("无法读取父 rollout {}: {error}", parent_path.display()))?;
-    let stamp = ParentFileStamp {
-        modified_nanos: metadata_modified_nanos(&metadata),
-        size: metadata.len(),
-    };
-    if let Ok(caches) = replay_caches().lock() {
-        if let Some(cached) = caches
-            .parent_timelines
-            .get(parent_path)
-            .filter(|entry| entry.stamp == stamp)
-        {
-            return signatures_before(&cached.timeline, parent_path, cutoff);
-        }
-    }
-
-    let file = File::open(parent_path)
-        .map_err(|error| format!("无法打开父 rollout {}: {error}", parent_path.display()))?;
-    let mut events = Vec::new();
-    let mut has_token_without_timestamp = false;
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<JsonValue>(&line) else {
-            continue;
-        };
-        let timestamp = parse_timestamp(value.get("timestamp"));
-        if value.get("type").and_then(JsonValue::as_str) != Some("event_msg")
-            || value
-                .get("payload")
-                .and_then(|payload| payload.get("type"))
-                .and_then(JsonValue::as_str)
-                != Some("token_count")
-        {
-            continue;
-        }
-        let Some(info) = value
-            .get("payload")
-            .and_then(|payload| payload.get("info"))
-            .filter(|info| !info.is_null())
-        else {
-            continue;
-        };
-        let Some(signature) = parse_token_signature(info) else {
-            continue;
-        };
-        let Some(timestamp) = timestamp else {
-            has_token_without_timestamp = true;
-            continue;
-        };
-        events.push(TimestampedTokenSignature {
-            timestamp,
-            signature,
-        });
-    }
-
-    let timeline = ParentTokenTimeline {
-        events,
-        has_token_without_timestamp,
-    };
-    let result = signatures_before(&timeline, parent_path, cutoff);
-    if let Ok(mut caches) = replay_caches().lock() {
-        caches.parent_timelines.insert(
-            parent_path.to_path_buf(),
-            CachedParentTimeline { stamp, timeline },
-        );
-    }
-    result
-}
-
-fn signatures_before(
-    timeline: &ParentTokenTimeline,
-    parent_path: &Path,
-    cutoff: DateTime<Utc>,
-) -> Result<Vec<TokenUsageSignature>, String> {
-    if timeline.has_token_without_timestamp {
-        return Err(format!(
-            "父 rollout {} 的 token_count 缺少有效 timestamp",
-            parent_path.display()
-        ));
-    }
-    if timeline.events.is_empty() {
-        return Err(format!(
-            "父 rollout {} 尚无可用 token_count",
-            parent_path.display()
-        ));
-    }
-    Ok(timeline
-        .events
-        .iter()
-        .filter(|event| event.timestamp <= cutoff)
-        .map(|event| event.signature.clone())
-        .collect())
-}
-
-fn matching_replay_prefix(child: &[ParsedTokenEvent], parent: &[TokenUsageSignature]) -> usize {
-    let mut parent_offset = 0usize;
-    let mut matched = 0usize;
-    for event in child {
-        let Some(relative_match) = parent[parent_offset..]
-            .iter()
-            .position(|signature| signature == &event.signature)
-        else {
-            break;
-        };
-        parent_offset += relative_match + 1;
-        matched += 1;
-    }
-    matched
 }
 
 fn normalize_codex_model(raw: &str) -> String {
@@ -1433,17 +1662,6 @@ fn get_meta_i64(conn: &Connection, key: &str) -> Option<i64> {
     .and_then(|value| value.parse().ok())
 }
 
-fn estimate_usage_cost_usd(by_model: &[CodexSessionUsageBreakdownRow]) -> f64 {
-    by_model.iter().fold(0.0, |sum, row| {
-        sum + crate::modules::codex_local_access::estimate_model_token_cost_usd(
-            &row.key,
-            row.input_tokens,
-            row.cached_input_tokens,
-            row.output_tokens,
-        )
-    })
-}
-
 fn query_totals(
     conn: &Connection,
     where_sql: &str,
@@ -1454,8 +1672,8 @@ fn query_totals(
             COALESCE(SUM(input_tokens), 0),
             COALESCE(SUM(cached_input_tokens), 0),
             COALESCE(SUM(output_tokens), 0),
-            COALESCE(COUNT(*), 0)
-         FROM session_usage_events {where_sql}"
+            COALESCE(SUM(request_count), 0)
+         FROM session_usage_report {where_sql}"
     );
     conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
         let input = row.get::<_, i64>(0)?.max(0) as u64;
@@ -1490,8 +1708,8 @@ fn query_breakdown(
             COALESCE(SUM(input_tokens), 0),
             COALESCE(SUM(cached_input_tokens), 0),
             COALESCE(SUM(output_tokens), 0),
-            COALESCE(COUNT(*), 0)
-         FROM session_usage_events {where_sql}
+            COALESCE(SUM(request_count), 0)
+         FROM session_usage_report {where_sql}
          GROUP BY {key_column}
          ORDER BY SUM(input_tokens + output_tokens) DESC, {key_column} ASC"
     );
@@ -1536,45 +1754,80 @@ fn query_day_breakdown(
     where_sql: &str,
     params: &[rusqlite::types::Value],
 ) -> Result<Vec<CodexSessionUsageBreakdownRow>, String> {
-    let sql = format!("SELECT timestamp, model, input_tokens, cached_input_tokens, output_tokens
-        FROM session_usage_events {where_sql}");
-    let mut statement = conn.prepare(&sql).map_err(|error| format!("查询会话用量日期失败: {error}"))?;
-    let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| Ok((
-        row.get::<_, i64>(0)?, row.get::<_, String>(1)?,
-        row.get::<_, i64>(2)?.max(0) as u64, row.get::<_, i64>(3)?.max(0) as u64,
-        row.get::<_, i64>(4)?.max(0) as u64,
-    ))).map_err(|error| format!("遍历会话用量日期失败: {error}"))?;
+    let sql = format!(
+        "SELECT CASE WHEN timestamp<=0 THEN '' ELSE COALESCE(date(timestamp,'unixepoch','localtime'),'') END AS day,
+                model,SUM(input_tokens),SUM(cached_input_tokens),SUM(output_tokens),SUM(request_count)
+         FROM session_usage_report {where_sql} GROUP BY day,model"
+    );
+    let mut statement = conn
+        .prepare(&sql)
+        .map_err(|error| format!("查询会话用量日期失败: {error}"))?;
+    let rows = statement
+        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?.max(0) as u64,
+                row.get::<_, i64>(3)?.max(0) as u64,
+                row.get::<_, i64>(4)?.max(0) as u64,
+                row.get::<_, i64>(5)?.max(0) as u64,
+            ))
+        })
+        .map_err(|error| format!("遍历会话用量日期失败: {error}"))?;
     let mut days: HashMap<String, HashMap<String, CodexSessionUsageTotals>> = HashMap::new();
     for row in rows {
-        let (timestamp, model, input, cached, output) = row.map_err(|error| format!("解析会话用量日期失败: {error}"))?;
-        let totals = days.entry(local_day_key(timestamp)).or_default().entry(model).or_default();
+        let (day, model, input, cached, output, requests) =
+            row.map_err(|error| format!("解析会话用量日期失败: {error}"))?;
+        let totals = days
+            .entry(day)
+            .or_default()
+            .entry(model)
+            .or_default();
         totals.input_tokens = totals.input_tokens.saturating_add(input);
         totals.cached_input_tokens = totals.cached_input_tokens.saturating_add(cached);
         totals.output_tokens = totals.output_tokens.saturating_add(output);
-        totals.total_tokens = totals.total_tokens.saturating_add(input.saturating_add(output));
-        totals.request_count = totals.request_count.saturating_add(1);
+        totals.total_tokens = totals
+            .total_tokens
+            .saturating_add(input.saturating_add(output));
+        totals.request_count = totals.request_count.saturating_add(requests);
     }
-    Ok(days.into_iter().map(|(key, models)| {
-        let mut row = CodexSessionUsageBreakdownRow {
-            label: key.clone(), key, input_tokens: 0, cached_input_tokens: 0,
-            output_tokens: 0, total_tokens: 0, request_count: 0, estimated_cost_usd: Some(0.0),
-        };
-        for (model, totals) in models {
-            row.input_tokens = row.input_tokens.saturating_add(totals.input_tokens);
-            row.cached_input_tokens = row.cached_input_tokens.saturating_add(totals.cached_input_tokens);
-            row.output_tokens = row.output_tokens.saturating_add(totals.output_tokens);
-            row.total_tokens = row.total_tokens.saturating_add(totals.total_tokens);
-            row.request_count = row.request_count.saturating_add(totals.request_count);
-            row.estimated_cost_usd = row.estimated_cost_usd.and_then(|cost| {
-                crate::modules::codex_local_access::estimate_known_model_token_cost_usd(
-                    &model, totals.input_tokens, totals.cached_input_tokens, totals.output_tokens,
-                ).map(|model_cost| cost + model_cost)
-            });
-        }
-        row
-    }).collect())
+    Ok(days
+        .into_iter()
+        .map(|(key, models)| {
+            let mut row = CodexSessionUsageBreakdownRow {
+                label: key.clone(),
+                key,
+                input_tokens: 0,
+                cached_input_tokens: 0,
+                output_tokens: 0,
+                total_tokens: 0,
+                request_count: 0,
+                estimated_cost_usd: Some(0.0),
+            };
+            for (model, totals) in models {
+                row.input_tokens = row.input_tokens.saturating_add(totals.input_tokens);
+                row.cached_input_tokens = row
+                    .cached_input_tokens
+                    .saturating_add(totals.cached_input_tokens);
+                row.output_tokens = row.output_tokens.saturating_add(totals.output_tokens);
+                row.total_tokens = row.total_tokens.saturating_add(totals.total_tokens);
+                row.request_count = row.request_count.saturating_add(totals.request_count);
+                row.estimated_cost_usd = row.estimated_cost_usd.and_then(|cost| {
+                    crate::modules::codex_local_access::estimate_known_model_token_cost_usd(
+                        &model,
+                        totals.input_tokens,
+                        totals.cached_input_tokens,
+                        totals.output_tokens,
+                    )
+                    .map(|model_cost| cost + model_cost)
+                });
+            }
+            row
+        })
+        .collect())
 }
 
+#[cfg(test)]
 fn local_day_key(timestamp: i64) -> String {
     if timestamp <= 0 {
         return String::new();
@@ -1597,46 +1850,88 @@ fn local_day_key(timestamp: i64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    include!("codex_session_usage_checkpoint_tests.rs");
+    include!("codex_session_usage_details_tests.rs");
 
     fn daily_cost_test_connection() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch("CREATE TABLE session_usage_events (
             timestamp INTEGER, model TEXT, input_tokens INTEGER, cached_input_tokens INTEGER,
             output_tokens INTEGER, instance_id TEXT
-        )").unwrap();
+        ); CREATE TEMP VIEW session_usage_report AS SELECT *,1 AS request_count FROM session_usage_events;").unwrap();
         connection
     }
 
     #[test]
     fn daily_cost_sums_models_and_preserves_time_and_instance_filters() {
         let conn = daily_cost_test_connection();
-        let noon = Local.with_ymd_and_hms(2026, 10, 3, 12, 0, 0).single().unwrap().timestamp();
-        let next_day = Local.with_ymd_and_hms(2026, 10, 4, 12, 0, 0).single().unwrap().timestamp();
-        for (timestamp, model, instance) in [(noon, "gpt-5.4", "a"), (noon + 1, "gpt-5.4-mini", "a"),
-            (next_day, "gpt-5.4", "a"), (noon, "gpt-5.4", "b")] {
-            conn.execute("INSERT INTO session_usage_events VALUES (?1, ?2, 1000000, 200000, 100000, ?3)",
-                rusqlite::params![timestamp, model, instance]).unwrap();
+        let noon = Local
+            .with_ymd_and_hms(2026, 10, 3, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let next_day = Local
+            .with_ymd_and_hms(2026, 10, 4, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        for (timestamp, model, instance) in [
+            (noon, "gpt-5.4", "a"),
+            (noon + 1, "gpt-5.4-mini", "a"),
+            (next_day, "gpt-5.4", "a"),
+            (noon, "gpt-5.4", "b"),
+        ] {
+            conn.execute(
+                "INSERT INTO session_usage_events VALUES (?1, ?2, 1000000, 200000, 100000, ?3)",
+                rusqlite::params![timestamp, model, instance],
+            )
+            .unwrap();
         }
-        let params = vec![rusqlite::types::Value::Integer(noon), rusqlite::types::Value::Integer(next_day),
-            rusqlite::types::Value::Text("a".into())];
-        let rows = query_day_breakdown(&conn, "WHERE timestamp >= ?1 AND timestamp < ?2 AND instance_id = ?3", &params).unwrap();
+        let params = vec![
+            rusqlite::types::Value::Integer(noon),
+            rusqlite::types::Value::Integer(next_day),
+            rusqlite::types::Value::Text("a".into()),
+        ];
+        let rows = query_day_breakdown(
+            &conn,
+            "WHERE timestamp >= ?1 AND timestamp < ?2 AND instance_id = ?3",
+            &params,
+        )
+        .unwrap();
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.key, "2026-10-03");
         assert_eq!(row.request_count, 2);
         assert_eq!(row.total_tokens, 2200000);
-        let expected = ["gpt-5.4", "gpt-5.4-mini"].into_iter().map(|model|
-            crate::modules::codex_local_access::estimate_known_model_token_cost_usd(model, 1000000, 200000, 100000).unwrap()
-        ).sum::<f64>();
+        let expected = ["gpt-5.4", "gpt-5.4-mini"]
+            .into_iter()
+            .map(|model| {
+                crate::modules::codex_local_access::estimate_known_model_token_cost_usd(
+                    model, 1000000, 200000, 100000,
+                )
+                .unwrap()
+            })
+            .sum::<f64>();
         assert!((row.estimated_cost_usd.unwrap() - expected).abs() < 1e-10);
     }
 
     #[test]
     fn daily_cost_distinguishes_unpriced_models_from_real_zero() {
         let conn = daily_cost_test_connection();
-        let noon = Local.with_ymd_and_hms(2026, 10, 3, 12, 0, 0).single().unwrap().timestamp();
-        conn.execute("INSERT INTO session_usage_events VALUES (?1, 'gpt-5.4', 0, 0, 0, 'a')", [noon]).unwrap();
-        assert_eq!(query_day_breakdown(&conn, "", &[]).unwrap()[0].estimated_cost_usd, Some(0.0));
+        let noon = Local
+            .with_ymd_and_hms(2026, 10, 3, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        conn.execute(
+            "INSERT INTO session_usage_events VALUES (?1, 'gpt-5.4', 0, 0, 0, 'a')",
+            [noon],
+        )
+        .unwrap();
+        assert_eq!(
+            query_day_breakdown(&conn, "", &[]).unwrap()[0].estimated_cost_usd,
+            Some(0.0)
+        );
         conn.execute("INSERT INTO session_usage_events VALUES (?1, 'unpriced-future-model', 500, 0, 20, 'a')", [noon]).unwrap();
         let row = &query_day_breakdown(&conn, "", &[]).unwrap()[0];
         assert_eq!(row.estimated_cost_usd, None);
@@ -1927,6 +2222,195 @@ mod tests {
         assert_eq!(report.totals.request_count, 2);
         assert_eq!(report.by_model.len(), 1);
         assert_eq!(report.by_model[0].key, "gpt-5.4");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn paginated_fork_counts_own_usage_without_local_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let sessions = home.join("sessions");
+        let child = rollout_path(&sessions, CHILD_ID);
+        let parent = rollout_path(&sessions, PARENT_ID);
+        let mut meta = session_meta_at(CHILD_ID, Some(PARENT_ID), "2026-07-10T03:10:00Z");
+        meta["ordinal"] = json!(25);
+        meta["payload"]["history_mode"] = json!("paginated");
+        meta["payload"]["history_base"] = json!({
+            "thread_id": PARENT_ID, "end_ordinal_exclusive": 25, "end_byte_offset": 41904,
+        });
+        write_jsonl(&child, &[meta]);
+        let store = SessionUsageStore::open_path(temp.path().join("usage.sqlite"));
+        let instances = [UsageInstance {
+            id: DEFAULT_INSTANCE_ID.into(), name: DEFAULT_INSTANCE_NAME.into(), data_dir: home,
+        }];
+        assert_eq!(store.sync(false, &instances).unwrap().imported, 0);
+        store.open_conn().unwrap().execute(
+            "UPDATE session_parser_checkpoints SET state=json_set(state,'$.version',1,'$.parent','Parent')",
+            [],
+        ).unwrap();
+        use std::io::Write;
+        let mut stream = fs::OpenOptions::new().append(true).open(&child).unwrap();
+        writeln!(stream, "{}", turn_context("gpt-5.6-sol")).unwrap();
+        writeln!(stream, "{}", token_count_with_last(
+            30, 6, 12, 11, 3, 5, "codex", "2026-07-10T03:10:05Z",
+        )).unwrap();
+        drop(stream);
+        let result = store.sync(false, &instances).unwrap();
+        assert_eq!(result.imported, 1);
+        assert_eq!(result.deferred_files, 0);
+        let query = CodexSessionUsageQuery::default();
+        let report = store.query(&query).unwrap();
+        assert_eq!(report.totals.input_tokens, 11);
+        assert_eq!(report.totals.output_tokens, 5);
+        assert_eq!(report.totals.total_tokens, 16);
+        assert_eq!(report.totals.request_count, 1);
+
+        write_jsonl(&parent, &[
+            session_meta(PARENT_ID),
+            turn_context("gpt-5.6-sol"),
+            token_count_with_last(9, 1, 3, 9, 1, 3, "codex", "2026-07-10T03:00:02Z"),
+            token_count_with_last(19, 3, 7, 10, 2, 4, "codex", "2026-07-10T03:00:03Z"),
+        ]);
+        store.sync(false, &instances).unwrap();
+        store.sync(false, &instances).unwrap();
+        let report = store.query(&query).unwrap();
+        assert_eq!(report.totals.input_tokens, 30);
+        assert_eq!(report.totals.cached_input_tokens, 6);
+        assert_eq!(report.totals.output_tokens, 12);
+        assert_eq!(report.totals.total_tokens, 42);
+        assert_eq!(report.totals.request_count, 3);
+    }
+
+    #[test]
+    fn paginated_fork_treats_an_inherited_cumulative_snapshot_as_baseline() {
+        let temp = tempfile::tempdir().unwrap();
+        let child = rollout_path(temp.path(), CHILD_ID);
+        let mut meta = session_meta_at(CHILD_ID, Some(PARENT_ID), "2026-07-10T03:10:00Z");
+        meta["ordinal"] = json!(25);
+        meta["payload"]["history_mode"] = json!("paginated");
+        meta["payload"]["history_base"] = json!({
+            "thread_id": PARENT_ID, "end_ordinal_exclusive": 25, "end_byte_offset": 41904,
+        });
+        write_jsonl(&child, &[
+            meta,
+            token_count_total(1_400, 100, 35, "2026-07-10T03:10:05Z"),
+            token_count_total(1_460, 120, 46, "2026-07-10T03:11:05Z"),
+        ]);
+        let parsed = parse_codex_file(&child, Some(CHILD_ID.to_string())).unwrap();
+        assert_eq!(nonzero_deltas(&parsed), vec![(60, 20, 11)]);
+    }
+
+    #[test]
+    fn continuation_rollout_is_counted_as_parent_fork_not_deferred() {
+        let dir = make_temp_dir("codex-usage-continuation");
+        let db_path = dir.join("usage.sqlite");
+        let home = dir.join("home");
+        let sessions = home.join("sessions").join("2026").join("07").join("10");
+        let parent = sessions.join(format!("rollout-2026-07-10T03-00-00-{PARENT_ID}.jsonl"));
+        // Continuation/branch form: the filename carries root UUID + `_` + leaf UUID while
+        // session_meta.id is the root. This used to be deferred and dropped entirely (#2897).
+        let child = sessions.join(format!(
+            "rollout-2026-07-10T03-10-00-{PARENT_ID}_{CHILD_ID}.jsonl"
+        ));
+        write_jsonl(
+            &parent,
+            &[
+                session_meta(PARENT_ID),
+                turn_context("gpt-5.4"),
+                token_count_with_last(1_000, 0, 20, 1_000, 0, 20, "codex", "2026-07-10T03:00:02Z"),
+            ],
+        );
+        write_jsonl(
+            &child,
+            &[
+                session_meta_at(PARENT_ID, None, "2026-07-10T03:10:00Z"),
+                turn_context("gpt-5.4"),
+                // replayed parent context: identical snapshot to the parent's only event
+                token_count_with_last(1_000, 0, 20, 1_000, 0, 20, "codex", "2026-07-10T03:00:02Z"),
+                // new usage after the branch point
+                token_count_with_last(1_400, 0, 35, 400, 0, 15, "codex", "2026-07-10T03:10:05Z"),
+            ],
+        );
+
+        let store = SessionUsageStore::open_path(db_path);
+        let instances = vec![UsageInstance {
+            id: DEFAULT_INSTANCE_ID.to_string(),
+            name: DEFAULT_INSTANCE_NAME.to_string(),
+            data_dir: home,
+        }];
+        let sync = store.sync(false, &instances).unwrap();
+        // The parent turn and the continuation's new turn are imported; the replayed parent
+        // context inside the continuation is skipped, so nothing is double counted.
+        assert_eq!(sync.imported, 2);
+        let report = store.query(&CodexSessionUsageQuery::default()).unwrap();
+        assert_eq!(report.totals.input_tokens, 1_400);
+        assert_eq!(report.totals.output_tokens, 35);
+        assert_eq!(report.totals.request_count, 2);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn continuation_rollout_counts_fully_when_root_missing() {
+        let dir = make_temp_dir("codex-usage-continuation-orphan");
+        let db_path = dir.join("usage.sqlite");
+        let home = dir.join("home");
+        let sessions = home.join("sessions").join("2026").join("07").join("10");
+        // Only the continuation exists; the root rollout is absent, so there is nothing to
+        // dedup against and the turn must still be counted (not dropped).
+        let child = sessions.join(format!(
+            "rollout-2026-07-10T03-10-00-{PARENT_ID}_{CHILD_ID}.jsonl"
+        ));
+        write_jsonl(
+            &child,
+            &[
+                session_meta_at(PARENT_ID, None, "2026-07-10T03:10:00Z"),
+                turn_context("gpt-5.4"),
+                token_count_with_last(1_400, 0, 35, 400, 0, 15, "codex", "2026-07-10T03:10:05Z"),
+            ],
+        );
+
+        let store = SessionUsageStore::open_path(db_path);
+        let instances = vec![UsageInstance {
+            id: DEFAULT_INSTANCE_ID.to_string(),
+            name: DEFAULT_INSTANCE_NAME.to_string(),
+            data_dir: home,
+        }];
+        let sync = store.sync(false, &instances).unwrap();
+        assert_eq!(sync.imported, 1);
+        let report = store.query(&CodexSessionUsageQuery::default()).unwrap();
+        assert_eq!(report.totals.input_tokens, 400);
+        assert_eq!(report.totals.request_count, 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn genuine_filename_meta_mismatch_is_still_deferred() {
+        let dir = make_temp_dir("codex-usage-mismatch");
+        let db_path = dir.join("usage.sqlite");
+        let home = dir.join("home");
+        let sessions = home.join("sessions").join("2026").join("07").join("10");
+        // Single-UUID filename whose id disagrees with session_meta.id and is not a
+        // root_leaf continuation: still treated as corrupt and dropped.
+        let file = sessions.join(format!("rollout-2026-07-10T03-00-00-{PARENT_ID}.jsonl"));
+        write_jsonl(
+            &file,
+            &[
+                session_meta(CHILD_ID),
+                turn_context("gpt-5.4"),
+                token_count_with_last(1_400, 0, 35, 400, 0, 15, "codex", "2026-07-10T03:00:02Z"),
+            ],
+        );
+
+        let store = SessionUsageStore::open_path(db_path);
+        let instances = vec![UsageInstance {
+            id: DEFAULT_INSTANCE_ID.to_string(),
+            name: DEFAULT_INSTANCE_NAME.to_string(),
+            data_dir: home,
+        }];
+        let sync = store.sync(false, &instances).unwrap();
+        assert_eq!(sync.imported, 0);
+        let report = store.query(&CodexSessionUsageQuery::default()).unwrap();
+        assert_eq!(report.totals.request_count, 0);
         fs::remove_dir_all(&dir).ok();
     }
 

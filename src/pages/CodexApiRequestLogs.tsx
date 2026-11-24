@@ -1,18 +1,21 @@
 import { resolveCodexAccountReferenceDisplayName } from "../utils/codexAccountDisplayName";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useDurableUiSetting } from "../hooks/useDurableUiSetting";
+import { previewDurableUiSetting, readDurableUiSetting } from "../utils/durableUiSettings";
 import { CodexOutputSpeed } from "../components/codex/CodexOutputSpeed";
 import { aggregateOutputSpeed, formatOutputSpeed } from "../utils/codexOutputSpeed";
-import { Check, CircleAlert, Columns3, Zap } from "lucide-react";
+import { Check, CircleAlert, Columns3, Route, SlidersHorizontal, X, Zap } from "lucide-react";
 import { SingleSelectDropdown } from "../components/SingleSelectDropdown";
 import { PaginationControls } from "../components/PaginationControls";
 import { CodexRequestProxyLabel } from "../components/codex/CodexRequestProxyLabel";
 import { CodexRequestDetailModal } from "../components/codex/CodexRequestDetailModal";
-import { hasRequestFirstResponse, requestServiceTierPresentation } from "../utils/codexRequestDiagnostics";
+import { authorizationFallbackReasonKey, authorizationFallbackSummaryKey, hasRequestFirstResponse, recordedServiceTierAdaptation, requestAuthorizationRouteKey, requestedServiceTierLabelKey } from "../utils/codexRequestDiagnostics";
 import { resolveCodexApiServiceLogModelPair } from "../utils/codexApiServiceLogModel";
 import type { CodexLocalAccessUsageEvent } from "../types/codexLocalAccess";
 import type { RequestLogKindFilter, RequestLogStatusFilter } from "./CodexApiServicePage";
 import type { CodexApiServiceViewProps } from "./CodexApiServiceView";
 import "./CodexApiRequestLogs.css";
+import "../components/codex/CodexAuthorizationFallback.css";
 
 const INTERNAL_API_KEY_ID = "__cockpit_internal__";
 
@@ -34,9 +37,9 @@ const DEFAULT_LOG_COLUMNS: LogColumn[] = LOG_COLUMNS
   .filter(({ id }) => id !== "proxy" && id !== "requestId")
   .map(({ id }) => id);
 
-function readLogColumns(): LogColumn[] {
+function readLogColumns(raw: string | null): LogColumn[] {
   try {
-    const stored: unknown = JSON.parse(localStorage.getItem(LOG_COLUMNS_STORAGE_KEY) || "null");
+    const stored: unknown = JSON.parse(raw || "null");
     if (Array.isArray(stored)) {
       const selected = LOG_COLUMNS.filter(({ id }) => stored.includes(id)).map(({ id }) => id);
       return selected.some((id) => id === "model" || id === "result") ? selected : ["model", ...selected];
@@ -62,6 +65,9 @@ type Props = Pick<CodexApiServiceViewProps,
   "normalizeRequestLogPageSize" |
   "REQUEST_LOG_PAGE_SIZE_OPTIONS" |
   "requestKindLabel" |
+  "requestLogAccountScope" |
+  "requestLogHighTokensOnly" |
+  "requestLogTokenThreshold" |
   "requestLogAccountQuery" |
   "requestLogApiKeyQuery" |
   "requestLogCurrentPage" |
@@ -70,11 +76,14 @@ type Props = Pick<CodexApiServiceViewProps,
   "requestLogEvents" |
   "requestLogInstanceOptions" |
   "requestLogInstanceQuery" |
+  "requestLogSourceKind" |
+  "requestLogPeerIp" |
   "requestLogKindFilter" |
   "requestLogKindOptions" |
   "requestLogLoaded" |
   "requestLogLoading" |
   "requestLogModelQuery" |
+  "requestLogSessionQuery" |
   "requestLogPageSize" |
   "requestLogRangeEnd" |
   "requestLogRangeStart" |
@@ -84,11 +93,17 @@ type Props = Pick<CodexApiServiceViewProps,
   "requestLogTotalPages" |
   "resolveClientInstanceLabel" |
   "setRequestLogAccountQuery" |
+  "setRequestLogAccountScope" |
+  "setRequestLogHighTokensOnly" |
+  "setRequestLogTokenThreshold" |
   "setRequestLogApiKeyQuery" |
   "setRequestLogErrorQuery" |
   "setRequestLogInstanceQuery" |
+  "setRequestLogSourceKind" |
+  "setRequestLogPeerIp" |
   "setRequestLogKindFilter" |
   "setRequestLogModelQuery" |
+  "setRequestLogSessionQuery" |
   "setRequestLogPage" |
   "setRequestLogPageSize" |
   "setRequestLogStatusFilter" |
@@ -111,6 +126,9 @@ export function CodexApiRequestLogs(props: Props) {
     normalizeRequestLogPageSize,
     REQUEST_LOG_PAGE_SIZE_OPTIONS,
     requestKindLabel,
+    requestLogAccountScope,
+    requestLogHighTokensOnly,
+    requestLogTokenThreshold,
     requestLogAccountQuery,
     requestLogApiKeyQuery,
     requestLogCurrentPage,
@@ -119,11 +137,14 @@ export function CodexApiRequestLogs(props: Props) {
     requestLogEvents,
     requestLogInstanceOptions,
     requestLogInstanceQuery,
+    requestLogSourceKind,
+    requestLogPeerIp,
     requestLogKindFilter,
     requestLogKindOptions,
     requestLogLoaded,
     requestLogLoading,
     requestLogModelQuery,
+    requestLogSessionQuery,
     requestLogPageSize,
     requestLogRangeEnd,
     requestLogRangeStart,
@@ -133,160 +154,261 @@ export function CodexApiRequestLogs(props: Props) {
     requestLogTotalPages,
     resolveClientInstanceLabel,
     setRequestLogAccountQuery,
+    setRequestLogAccountScope,
+    setRequestLogHighTokensOnly,
+    setRequestLogTokenThreshold,
     setRequestLogApiKeyQuery,
     setRequestLogErrorQuery,
     setRequestLogInstanceQuery,
+    setRequestLogSourceKind,
+    setRequestLogPeerIp,
     setRequestLogKindFilter,
     setRequestLogModelQuery,
+    setRequestLogSessionQuery,
     setRequestLogPage,
     setRequestLogPageSize,
     setRequestLogStatusFilter,
     t,
     truncateRequestLogErrorDetail
   } = props;
+  const sourceLabels = {
+    all: t("codex.apiService.logs.allSources"),
+    local: t("codex.apiService.logs.sourceLocal"),
+    lan: t("codex.apiService.logs.sourceLan"),
+    remote: t("codex.apiService.logs.sourceRemote"),
+    unknown: t("common.unknown"),
+  };
   const [selectedRequest, setSelectedRequest] = useState<CodexLocalAccessUsageEvent | null>(null);
-  const [visibleColumns, setVisibleColumns] = useState<LogColumn[]>(readLogColumns);
+  const visibleColumns = readLogColumns(useDurableUiSetting(LOG_COLUMNS_STORAGE_KEY));
   const [columnSettingsOpen, setColumnSettingsOpen] = useState(false);
+  const [tokenThresholdText, setTokenThresholdText] = useState(() => String(requestLogTokenThreshold));
+  useEffect(() => setTokenThresholdText(String(requestLogTokenThreshold)), [requestLogTokenThreshold]);
+  const typedThreshold = /^\d+$/.test(tokenThresholdText) ? Number(tokenThresholdText) : 0;
+  const validThreshold = Number.isSafeInteger(typedThreshold) && typedThreshold > 0;
+  const thresholdHint = t("codex.apiService.logs.highTokenHint", { threshold: formatCompactNumber(requestLogTokenThreshold) });
+  const activeAdvancedFilterCount = [
+    (requestLogSessionQuery ?? "").trim(),
+    (requestLogApiKeyQuery ?? "").trim(),
+    (requestLogInstanceQuery ?? "").trim(),
+    requestLogSourceKind && requestLogSourceKind !== "all" ? requestLogSourceKind : "",
+    (requestLogPeerIp ?? "").trim(),
+    (requestLogErrorQuery ?? "").trim(),
+  ].filter(Boolean).length;
+  const [advancedFiltersOpen, setAdvancedFiltersOpen] = useState(
+    () => activeAdvancedFilterCount > 0,
+  );
+  useEffect(() => {
+    if (activeAdvancedFilterCount > 0) {
+      setAdvancedFiltersOpen(true);
+    }
+  }, [activeAdvancedFilterCount]);
   const columnVisible = (column: LogColumn) => visibleColumns.includes(column);
   const columnRequired = (column: LogColumn) => (column === "model" || column === "result") &&
     columnVisible(column) && !columnVisible(column === "model" ? "result" : "model");
   const activeColumns = LOG_COLUMNS.filter(({ id }) => columnVisible(id));
   const toggleColumn = (column: LogColumn) => {
-    setVisibleColumns((current) => {
-      if ((column === "model" || column === "result") && current.includes(column) &&
-        !current.includes(column === "model" ? "result" : "model")) return current;
-      const next = LOG_COLUMNS.filter(({ id }) => id === column ? !current.includes(id) : current.includes(id)).map(({ id }) => id);
-      try {
-        localStorage.setItem(LOG_COLUMNS_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // 存储不可用不应阻止本次列切换。
-      }
-      return next;
-    });
+    const current = readLogColumns(readDurableUiSetting(LOG_COLUMNS_STORAGE_KEY));
+    if ((column === "model" || column === "result") && current.includes(column) &&
+        !current.includes(column === "model" ? "result" : "model")) return;
+    const next = LOG_COLUMNS.filter(({ id }) => id === column ? !current.includes(id) : current.includes(id)).map(({ id }) => id);
+    previewDurableUiSetting(LOG_COLUMNS_STORAGE_KEY, JSON.stringify(next));
   };
   const pageSpeed = aggregateOutputSpeed(requestLogEvents);
   const pageSpeedValue = formatOutputSpeed(pageSpeed.tokensPerSecond);
   const initialLoading = requestLogLoading && !requestLogLoaded;
   return (
               <>
-                <div className="codex-api-service-log-filters">
-                  <label>
-                    <span>
-                      {t("codex.apiService.logs.modelFilter", "模型")}
-                    </span>
-                    <input
-                      value={requestLogModelQuery}
-                      onChange={(event) =>
-                        setRequestLogModelQuery(event.target.value)
-                      }
-                      placeholder={t(
-                        "codex.apiService.logs.modelPlaceholder",
-                        "Model ID",
-                      )}
-                    />
-                  </label>
-                  <label>
-                    <span>
-                      {t("codex.apiService.logs.accountFilter", "Account")}
-                    </span>
-                    <input
-                      value={requestLogAccountQuery}
-                      onChange={(event) =>
-                        setRequestLogAccountQuery(event.target.value)
-                      }
-                      placeholder={t(
-                        "codex.apiService.logs.accountPlaceholder",
-                        "Email or account ID",
-                      )}
-                    />
-                  </label>
-                  <label>
-                    <span>
-                      {t("codex.apiService.logs.apiKeyFilter", "API Key")}
-                    </span>
-                    <input
-                      value={requestLogApiKeyQuery}
-                      onChange={(event) =>
-                        setRequestLogApiKeyQuery(event.target.value)
-                      }
-                      placeholder={t(
-                        "codex.apiService.logs.apiKeyPlaceholder",
-                        "Name or ID",
-                      )}
-                    />
-                  </label>
-                  <label>
-                    <span>
-                      {t("codex.apiService.logs.instanceFilter", "Instance")}
-                    </span>
-                    <SingleSelectDropdown
-                      value={requestLogInstanceQuery}
-                      options={requestLogInstanceOptions}
-                      onChange={setRequestLogInstanceQuery}
-                      ariaLabel={t(
-                        "codex.apiService.logs.instanceFilter",
-                        "Instance",
-                      )}
-                      placeholder={t(
-                        "codex.apiService.logs.allInstances",
-                        "All Instances",
-                      )}
-                    />
-                  </label>
-                  <label>
-                    <span>{t("codex.apiService.logs.kindFilter", "Type")}</span>
-                    <SingleSelectDropdown
-                      value={requestLogKindFilter}
-                      options={requestLogKindOptions}
-                      onChange={(value) =>
-                        setRequestLogKindFilter(value as RequestLogKindFilter)
-                      }
-                      ariaLabel={t("codex.apiService.logs.kindFilter", "Type")}
-                    />
-                  </label>
-                  <label>
-                    <span>
-                      {t("codex.apiService.logs.statusFilter", "Status")}
-                    </span>
-                    <SingleSelectDropdown
-                      value={requestLogStatusFilter}
-                      options={requestLogStatusOptions}
-                      onChange={(value) =>
-                        setRequestLogStatusFilter(
-                          value as RequestLogStatusFilter,
-                        )
-                      }
-                      ariaLabel={t(
-                        "codex.apiService.logs.statusFilter",
-                        "Status",
-                      )}
-                    />
-                  </label>
-                  <label>
-                    <span>
-                      {t("codex.apiService.logs.errorFilter", "Error")}
-                    </span>
-                    <input
-                      value={requestLogErrorQuery}
-                      onChange={(event) =>
-                        setRequestLogErrorQuery(event.target.value)
-                      }
-                      placeholder={t(
-                        "codex.apiService.logs.errorPlaceholder",
-                        "Error category",
-                      )}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={clearRequestLogFilters}
-                    disabled={!hasRequestLogFilters}
-                  >
-                    {t("codex.apiService.logs.clearFilters", "Clear Filters")}
-                  </button>
+                <div className="codex-api-service-log-filters-shell">
+                  <div className="codex-api-service-log-filters codex-api-service-log-filters-primary">
+                    <label>
+                      <span>
+                        {t("codex.apiService.logs.modelFilter", "模型")}
+                      </span>
+                      <input
+                        value={requestLogModelQuery}
+                        onChange={(event) =>
+                          setRequestLogModelQuery(event.target.value)
+                        }
+                        placeholder={t(
+                          "codex.apiService.logs.modelPlaceholder",
+                          "Model ID",
+                        )}
+                      />
+                    </label>
+                    <label>
+                      <span>
+                        {t("codex.apiService.logs.accountFilter", "Account")}
+                      </span>
+                      <input
+                        value={requestLogAccountQuery}
+                        onChange={(event) =>
+                          setRequestLogAccountQuery(event.target.value)
+                        }
+                        placeholder={t("codex.apiService.logs.accountPlaceholder")}
+                      />
+                    </label>
+                    <label>
+                      <span>{t("codex.apiService.logs.kindFilter", "Type")}</span>
+                      <SingleSelectDropdown
+                        value={requestLogKindFilter}
+                        options={requestLogKindOptions}
+                        onChange={(value) =>
+                          setRequestLogKindFilter(value as RequestLogKindFilter)
+                        }
+                        ariaLabel={t("codex.apiService.logs.kindFilter", "Type")}
+                      />
+                    </label>
+                    <label>
+                      <span>
+                        {t("codex.apiService.logs.statusFilter", "Status")}
+                      </span>
+                      <SingleSelectDropdown
+                        value={requestLogStatusFilter}
+                        options={requestLogStatusOptions}
+                        onChange={(value) =>
+                          setRequestLogStatusFilter(
+                            value as RequestLogStatusFilter,
+                          )
+                        }
+                        ariaLabel={t(
+                          "codex.apiService.logs.statusFilter",
+                          "Status",
+                        )}
+                      />
+                    </label>
+                    <div className="codex-request-log-filter-actions">
+                      <button
+                        type="button"
+                        className={`btn btn-secondary btn-sm${advancedFiltersOpen ? " is-active" : ""}`}
+                        onClick={() => setAdvancedFiltersOpen((open) => !open)}
+                        aria-expanded={advancedFiltersOpen}
+                      >
+                        <SlidersHorizontal size={13} />
+                        {t("codex.apiService.logs.moreFilters", "更多筛选")}
+                        {activeAdvancedFilterCount > 0 && (
+                          <span className="codex-request-log-filter-badge">
+                            {activeAdvancedFilterCount}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={clearRequestLogFilters}
+                        disabled={!hasRequestLogFilters}
+                      >
+                        {t("codex.apiService.logs.clearFilters", "Clear Filters")}
+                      </button>
+                    </div>
+                  </div>
+                  {advancedFiltersOpen && (
+                    <div className="codex-api-service-log-filters codex-api-service-log-filters-secondary">
+                      <label>
+                        <span>{t("codex.apiService.logs.sessionFilter")}</span>
+                        <input
+                          value={requestLogSessionQuery}
+                          onChange={(event) => setRequestLogSessionQuery(event.target.value)}
+                          placeholder={t("codex.apiService.logs.sessionPlaceholder")}
+                        />
+                      </label>
+                      <label>
+                        <span>
+                          {t("codex.apiService.logs.apiKeyFilter", "API Key")}
+                        </span>
+                        <input
+                          value={requestLogApiKeyQuery}
+                          onChange={(event) =>
+                            setRequestLogApiKeyQuery(event.target.value)
+                          }
+                          placeholder={t(
+                            "codex.apiService.logs.apiKeyPlaceholder",
+                            "Name or ID",
+                          )}
+                        />
+                      </label>
+                      <label>
+                        <span>
+                          {t("codex.apiService.logs.instanceFilter", "Instance")}
+                        </span>
+                        <SingleSelectDropdown
+                          value={requestLogInstanceQuery}
+                          options={requestLogInstanceOptions}
+                          onChange={setRequestLogInstanceQuery}
+                          ariaLabel={t(
+                            "codex.apiService.logs.instanceFilter",
+                            "Instance",
+                          )}
+                          placeholder={t(
+                            "codex.apiService.logs.allInstances",
+                            "All Instances",
+                          )}
+                        />
+                      </label>
+                      <label>
+                        <span>{t("codex.apiService.logs.connectionSource")}</span>
+                        <SingleSelectDropdown
+                          value={requestLogSourceKind}
+                          options={Object.entries(sourceLabels).map(([value, label]) => ({ value, label }))}
+                          onChange={setRequestLogSourceKind}
+                          ariaLabel={t("codex.apiService.logs.connectionSource")}
+                        />
+                      </label>
+                      <label>
+                        <span>{t("codex.apiService.logs.peerIp")}</span>
+                        <input
+                          value={requestLogPeerIp}
+                          onChange={(event) => setRequestLogPeerIp(event.target.value)}
+                          spellCheck={false}
+                          placeholder="192.168.1.10"
+                        />
+                      </label>
+                      <label>
+                        <span>
+                          {t("codex.apiService.logs.errorFilter", "Error")}
+                        </span>
+                        <input
+                          value={requestLogErrorQuery}
+                          onChange={(event) =>
+                            setRequestLogErrorQuery(event.target.value)
+                          }
+                          placeholder={t(
+                            "codex.apiService.logs.errorPlaceholder",
+                            "Error category",
+                          )}
+                        />
+                      </label>
+                      <form className="codex-request-log-threshold" onSubmit={(event) => {
+                        event.preventDefault();
+                        if (validThreshold) setRequestLogTokenThreshold(typedThreshold);
+                      }}>
+                        <label>
+                          <span>{t("codex.apiService.logs.tokenThreshold")}</span>
+                          <input inputMode="numeric" value={tokenThresholdText}
+                            aria-invalid={!validThreshold}
+                            onChange={(event) => setTokenThresholdText(event.target.value)} />
+                        </label>
+                        <button type="submit" className="btn btn-secondary btn-sm"
+                          disabled={!validThreshold || typedThreshold === requestLogTokenThreshold}>
+                          {t("common.confirm")}
+                        </button>
+                      </form>
+                    </div>
+                  )}
                 </div>
                 <div className="codex-request-log-toolbar">
+                  {requestLogAccountScope && (
+                    <button type="button" className="btn btn-secondary btn-sm"
+                      title={t("codex.apiService.logs.clearFilters")}
+                      onClick={() => setRequestLogAccountScope(null)}>
+                      {maskAccountText(requestLogAccountScope.name)} <X size={13} aria-hidden="true" />
+                    </button>
+                  )}
+                  <button type="button" className="btn btn-secondary btn-sm codex-request-log-high-filter"
+                    title={thresholdHint} aria-pressed={requestLogHighTokensOnly}
+                    onClick={() => setRequestLogHighTokensOnly(!requestLogHighTokensOnly)}>
+                    <Zap size={13} aria-hidden="true" />
+                    {t("codex.apiService.logs.highTokenRequests")}
+                  </button>
                   {requestLogEvents.length > 0 && <div className="codex-output-speed-summary" title={t("common.outputSpeed.pageHint")}>
                     <span>{t("common.outputSpeed.pageAverage")} {pageSpeedValue == null ? "—" : t("common.outputSpeed.value", { value: pageSpeedValue })}</span>
                     <span>{t("common.outputSpeed.pageSamples", { count: pageSpeed.samples })}</span>
@@ -345,18 +467,26 @@ export function CodexApiRequestLogs(props: Props) {
                       </tr></thead>
                       <tbody>{requestLogEvents.map((event, index) => {
                         const fullErrorDetail = cleanRequestLogErrorDetail(event.errorMessage);
+                        const fallbackSummaryKey = authorizationFallbackSummaryKey(event.authorizationFallback);
+                        const fallbackAccount = event.authorizationFallback ? maskAccountText(resolveCodexAccountReferenceDisplayName(event.authorizationFallback.fromAccountId, null, accountDisplayNames, t("common.apiKeyAccount"))) : "";
                         const errorDetail = truncateRequestLogErrorDetail(fullErrorDetail);
                         const accountDisplayName = resolveCodexAccountReferenceDisplayName(event.accountId, event.email, accountDisplayNames, t("common.apiKeyAccount")) || "—";
                         const maskedAccount = maskAccountText(accountDisplayName);
-                        const tiers = requestServiceTierPresentation(event);
-                        const requestedTier = tiers.requested.toLowerCase();
+                        const adaptation = recordedServiceTierAdaptation(event.serviceTierAdaptation);
+                        const originalTier = adaptation?.requestedTier ?? event.requestedServiceTier?.trim() ?? "";
+                        const originalTierKey = requestedServiceTierLabelKey(originalTier);
+                        const requestedTier = originalTier.toLowerCase();
                         const speed = ["priority", "fast"].includes(requestedTier) ? "fast"
+                          : requestedTier === "ultrafast" ? "ultrafast"
                           : ["standard", "default"].includes(requestedTier) ? "standard" : null;
                         // 与请求模型相同时也保留实际上游模型；旧记录缺失时不推断。
                         const { requestedModel, upstreamModel } = resolveCodexApiServiceLogModelPair(event);
                         const apiKeyLabel = event.apiKeyId === INTERNAL_API_KEY_ID
                           ? t("codex.localAccess.internalSchedulerLabel", "Internal scheduler")
                           : event.apiKeyLabel || event.apiKeyId || "—";
+                        const connectionLabel = event.connectionSource
+                          ? `${sourceLabels[event.connectionSource.kind]} · ${event.connectionSource.peerIp}`
+                          : sourceLabels.unknown;
                         const instanceLabel = resolveClientInstanceLabel(event.clientInstanceId, codexInstances, t);
                         return <tr key={`${event.timestamp}-${event.requestId || event.apiKeyId}-${index}`}>
                           {columnVisible("time") && <td><span className="codex-request-log-time">{formatDateTime(event.timestamp)}</span></td>}
@@ -367,9 +497,11 @@ export function CodexApiRequestLogs(props: Props) {
                               <div className="codex-request-log-tags">
                                 <span className="codex-api-service-pill muted">{requestKindLabel(event.requestKind, t)}</span>
                                 {event.reasoningEffort && <span className="codex-api-service-pill muted" title={t("codex.apiService.logs.reasoningEffort", "思考强度")}>{event.reasoningEffort}</span>}
-                                {speed && <span className={`codex-request-log-speed ${speed}`} title={t("codex.apiService.logs.serviceTierHint")}>
-                                  {speed === "fast" && <Zap size={12} aria-hidden="true" />}
-                                  {t(speed === "fast" ? "codex.speed.fast" : "codex.speed.standard")}
+                                {adaptation ? <span className="codex-request-log-speed standard adjusted" title={t("codex.apiService.logs.officialDefaultSpeed")}>
+                                  {t("codex.apiService.logs.speedAdjusted", { tier: originalTierKey ? t(originalTierKey) : originalTier })}
+                                </span> : speed && <span className={`codex-request-log-speed ${speed}`} title={t("codex.apiService.logs.requestedTier", { tier: t(`codex.speed.${speed}`) })}>
+                                  {speed !== "standard" && <Zap size={12} aria-hidden="true" />}
+                                  {t(`codex.speed.${speed}`)}
                                 </span>}
                               </div>
                             </div>
@@ -377,19 +509,34 @@ export function CodexApiRequestLogs(props: Props) {
                           {columnVisible("result") && <td>
                             <div className="codex-request-log-stack">
                               <span className={`codex-api-service-pill ${event.success ? "success" : "error"}`}>{event.success ? t("codex.localAccess.requestLogSuccess", "成功") : t("codex.localAccess.requestLogFailed", "失败")}</span>
+                              {fallbackSummaryKey && <span className="codex-api-service-pill muted codex-request-log-fallback" title={`${fallbackAccount} · ${t(authorizationFallbackReasonKey(event.authorizationFallback!.reason))}`}><Route size={12} aria-hidden="true" />{t(fallbackSummaryKey)}</span>}
                               {event.httpStatus ? <span>{t("codex.apiService.logs.httpStatus", { status: event.httpStatus, defaultValue: "HTTP {{status}}" })}</span> : null}
                               {(event.errorCategory || errorDetail) && <span className="codex-request-log-truncate codex-request-log-error" title={fullErrorDetail || event.errorCategory}>{event.errorCategory || errorDetail}</span>}
                             </div>
                           </td>}
                           {columnVisible("source") && <td><div className="codex-request-log-stack">
+                            <span className="codex-request-log-truncate" title={connectionLabel}><span className="codex-request-log-label">{t("codex.apiService.logs.connectionSource")}</span> {connectionLabel}</span>
                             <span className="codex-request-log-truncate" title={`${t("codex.apiService.logs.apiKeyFilter", "API Key")}: ${apiKeyLabel}`}><span className="codex-request-log-label">{t("codex.apiService.logs.apiKeyFilter", "API Key")}</span> {apiKeyLabel}</span>
                             <span className="codex-request-log-truncate" title={event.clientInstanceId ? `${instanceLabel} (${event.clientInstanceId})` : instanceLabel}><span className="codex-request-log-label">{t("codex.apiService.logs.instanceFilter", "Instance")}</span> {instanceLabel}</span>
+                            <span className="codex-request-log-truncate" title={t(requestAuthorizationRouteKey(event.accountId, event.authorizationRoute))}><span className="codex-request-log-label">{t("codex.requestDiagnostics.authorizationRoute")}</span> {t(requestAuthorizationRouteKey(event.accountId, event.authorizationRoute))}</span>
                           </div></td>}
                           {columnVisible("account") && <td><span className="codex-request-log-truncate" title={maskedAccount}>{maskedAccount}</span></td>}
                           {columnVisible("tokens") && <td><div className="codex-request-log-token-grid">
                             {([["tokenInput", event.inputTokens], ["tokenOutput", event.outputTokens], ["tokenCache", event.cachedTokens], ["tokenTotal", event.totalTokens]] as const).map(([key, count]) => <span key={key} className={key === "tokenTotal" ? "codex-request-log-token-total" : undefined}>
                               <span className="codex-request-log-label" title={t(`codex.apiService.logs.${key}`)}>{t(`codex.apiService.logs.${key}`)}</span><span className="codex-request-log-token-value" title={String(count)}>{formatCompactNumber(count)}</span>
                             </span>)}
+                            {event.inputTextCharacters != null && (
+                              <span title={t("codex.apiService.logs.inputTextCharactersHint")}>
+                                <span className="codex-request-log-label">{t("codex.apiService.logs.inputTextCharacters")}</span>
+                                <span className="codex-request-log-token-value">{event.inputTextCharacters.toLocaleString()}</span>
+                              </span>
+                            )}
+                            {event.totalTokens >= requestLogTokenThreshold && (
+                              <span className="codex-request-log-high-token" title={thresholdHint}>
+                                <Zap size={12} aria-hidden="true" />
+                                {t("codex.apiService.logs.highTokenBadge")}
+                              </span>
+                            )}
                           </div></td>}
                           {columnVisible("cost") && <td className="numeric">{formatUsdCost(event.estimatedCostUsd)}</td>}
                           {columnVisible("performance") && <td><div className="codex-request-log-stack codex-request-log-performance">

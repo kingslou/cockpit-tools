@@ -2,32 +2,67 @@ use crate::models::codex::CodexAccount;
 use crate::models::ssh_server::{
     SshAuthConfig, SshCodexSyncResult, SshCodexSyncStatus, SshServer, SshServerStore,
 };
-use crate::modules::{account, atomic_write, codex_account, logger};
+use crate::modules::{account, codex_account, codex_instance, codex_local_access, logger};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::time::timeout;
 use uuid::Uuid;
 
+#[path = "ssh_server_store.rs"]
+mod store;
+#[path = "ssh_server_batch.rs"]
+mod batch;
+#[path = "ssh_server_api_service.rs"]
+mod api_service;
+pub use crate::models::ssh_server::SshServerList;
+pub(crate) use api_service::{
+    api_service_activated, close_api_service_tunnels, default_binding_saved, run_api_service_sync,
+};
+
+#[path = "ssh_server_process.rs"]
+mod process;
+
+pub(crate) use process::output as command_output;
+
+pub(crate) fn has_auto_sync_targets() -> bool {
+    load_store().is_ok_and(|state| !store::switch_targets(&state).is_empty())
+}
+
 const SSH_SERVERS_FILE: &str = "ssh_servers.json";
-const STORE_VERSION: &str = "1";
 /// TCP/SSH 握手超时（传给 OpenSSH ConnectTimeout）
 const CONNECTION_TIMEOUT_SECS: u64 = 12;
 /// 测连整段命令墙钟超时
 const TEST_COMMAND_TIMEOUT_SECS: u64 = 20;
 /// 读写同步脚本墙钟超时
 const SYNC_TIMEOUT_SECS: u64 = 45;
-/// 远端 app-server reload 墙钟超时（略放宽；失败不阻断已校验写入）
-const APP_SERVER_RELOAD_TIMEOUT_SECS: u64 = 20;
+static ACCOUNT_SYNC_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SshServerList {
-    pub selected_server_id: Option<String>,
-    pub servers: Vec<SshServer>,
+pub(crate) fn sync_binding_id(account: &CodexAccount) -> &str {
+    if codex_local_access::is_local_access_runtime_account_id(&account.id) {
+        codex_instance::CODEX_API_SERVICE_BIND_ACCOUNT_ID
+    } else {
+        &account.id
+    }
+}
+
+pub(crate) fn is_current_sync_account(account: &CodexAccount) -> bool {
+    if codex_local_access::is_local_access_runtime_account_id(&account.id) {
+        return api_service::is_bound();
+    }
+    codex_account::get_current_account().is_some_and(|current| {
+        current.id == account.id && current.token_generation == account.token_generation
+    })
+}
+
+fn ensure_current_sync_account(account: &CodexAccount) -> Result<(), String> {
+    if is_current_sync_account(account) {
+        Ok(())
+    } else {
+        Err("ssh_sync_superseded: a newer Codex account is active".into())
+    }
 }
 
 fn now_timestamp() -> i64 {
@@ -54,6 +89,7 @@ fn sanitize_error(error: impl ToString) -> String {
     let mut value = error.to_string();
     for marker in [
         "OPENAI_API_KEY",
+        "experimental_bearer_token",
         "access_token",
         "refresh_token",
         "id_token",
@@ -196,93 +232,49 @@ fn normalize_server(
 }
 
 pub fn load_store() -> Result<SshServerStore, String> {
-    let path = store_path()?;
-    if !path.exists() {
-        return Ok(SshServerStore::default());
-    }
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read SSH servers store: {}", e))?;
-    let mut store: SshServerStore = atomic_write::parse_json_with_auto_restore(&path, &content)
-        .map_err(|e| format!("Failed to parse SSH servers store: {}", e))?;
-    if store.version.trim().is_empty() {
-        store.version = STORE_VERSION.to_string();
-    }
-    if let Some(selected_id) = store.selected_server_id.clone() {
-        if !store.servers.iter().any(|server| server.id == selected_id) {
-            store.selected_server_id = None;
-        }
-    }
-    Ok(store)
+    store::load(&store_path()?)
 }
 
+#[cfg(test)]
 fn save_store(store: &SshServerStore) -> Result<(), String> {
     let path = store_path()?;
     let content = serde_json::to_string_pretty(store)
         .map_err(|e| format!("Failed to serialize SSH servers store: {}", e))?;
-    atomic_write::write_string_atomic(&path, &content)
+    crate::modules::atomic_write::write_string_atomic(&path, &content)
 }
 
 pub fn list_servers() -> Result<SshServerList, String> {
-    let store = load_store()?;
-    Ok(SshServerList {
-        selected_server_id: store.selected_server_id,
-        servers: store.servers,
-    })
+    Ok(load_store()?.into())
 }
 
 pub fn upsert_server(server: SshServer) -> Result<SshServerList, String> {
-    let mut store = load_store()?;
-    store.version = STORE_VERSION.to_string();
-    let existing_index = store.servers.iter().position(|item| item.id == server.id);
-    let existing = existing_index.and_then(|index| store.servers.get(index));
-    let server = normalize_server(server, existing)?;
-    if let Some(index) = existing_index {
-        store.servers[index] = server;
-    } else {
-        store.servers.push(server);
-    }
-    save_store(&store)?;
-    list_servers()
+    store::update(&store_path()?, |store| {
+        let existing_index = store.servers.iter().position(|item| item.id == server.id);
+        let existing = existing_index.and_then(|index| store.servers.get(index));
+        let server = normalize_server(server, existing)?;
+        // Saving another auto-sync server adds it without replacing prior targets.
+        store.selected_server_ids.retain(|id| id != &server.id);
+        if server.sync_on_codex_switch { store.selected_server_ids.push(server.id.clone()); }
+        if let Some(index) = existing_index { store.servers[index] = server; }
+        else { store.servers.push(server); }
+        Ok(())
+    }).inspect(api_service::server_list_changed)
 }
 
 pub fn delete_server(server_id: &str) -> Result<SshServerList, String> {
-    let mut store = load_store()?;
     let server_id = server_id.trim();
-    store.servers.retain(|server| server.id != server_id);
-    if store.selected_server_id.as_deref() == Some(server_id) {
-        store.selected_server_id = None;
-    }
-    save_store(&store)?;
-    list_servers()
+    store::update(&store_path()?, |store| {
+        store.servers.retain(|server| server.id != server_id);
+        Ok(())
+    }).inspect(api_service::server_list_changed)
 }
 
-pub fn select_server(server_id: Option<String>) -> Result<SshServerList, String> {
-    let mut store = load_store()?;
-    let selected = server_id.and_then(|value| {
-        let trimmed = value.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
-    });
-    if let Some(selected_id) = selected.as_deref() {
-        if !store.servers.iter().any(|server| server.id == selected_id) {
-            return Err(format!("SSH server not found: {}", selected_id));
-        }
-    }
-    store.selected_server_id = selected;
-    save_store(&store)?;
-    list_servers()
+pub fn select_servers(server_ids: Vec<String>) -> Result<SshServerList, String> {
+    store::select(&store_path()?, server_ids).inspect(api_service::server_list_changed)
 }
 
-fn selected_server_from_store(store: &SshServerStore) -> Option<SshServer> {
-    let selected_id = store.selected_server_id.as_deref()?;
-    store
-        .servers
-        .iter()
-        .find(|server| server.id == selected_id)
-        .cloned()
+pub fn set_server_selected(server_id: &str, selected: bool) -> Result<SshServerList, String> {
+    store::set_selected(&store_path()?, server_id, selected).inspect(api_service::server_list_changed)
 }
 
 /// OpenSSH 参数：非交互、握手超时与私钥 IdentitiesOnly，避免 agent 里一堆 key 拖慢/超时。
@@ -309,8 +301,20 @@ fn build_ssh_args(server: &SshServer, connect_timeout_secs: u64) -> Vec<String> 
         args.push("-i".to_string());
         args.push(path.clone());
     }
+    args.push("--".into());
     args.push(format!("{}@{}", server.username, server.host));
     args
+}
+
+fn ssh_command(server: &SshServer, timeout_secs: u64, options: &[&str]) -> Command {
+    let mut command = Command::new("ssh");
+    command.args(options).args(build_ssh_args(
+        server,
+        timeout_secs.min(CONNECTION_TIMEOUT_SECS),
+    ));
+    #[cfg(target_os = "windows")]
+    command.creation_flags(0x0800_0000);
+    command
 }
 
 async fn run_ssh(
@@ -319,43 +323,10 @@ async fn run_ssh(
     remote_args: &[&str],
     stdin_payload: Option<String>,
 ) -> Result<String, String> {
-    // 握手超时与整段墙钟分开：ConnectTimeout 用连接上限，命令本身可更长
-    let connect_timeout = CONNECTION_TIMEOUT_SECS.min(timeout_secs);
-    let mut command = Command::new("ssh");
-    command.args(build_ssh_args(server, connect_timeout));
+    let mut command = ssh_command(server, timeout_secs, &["-o", "ClearAllForwardings=yes"]);
     command.args(remote_args);
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    if stdin_payload.is_some() {
-        command.stdin(Stdio::piped());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
 
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("ssh_binary_missing: {}", e))?;
-    if let Some(payload) = stdin_payload {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "ssh_connection_failed: stdin unavailable".to_string())?;
-        stdin
-            .write_all(payload.as_bytes())
-            .await
-            .map_err(|e| format!("ssh_connection_failed: {}", e))?;
-        // 尽快关闭 stdin，避免远端 sh -s 一直等 EOF
-        drop(stdin);
-    }
-
-    let output = timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-        .await
-        .map_err(|_| "ssh_connection_failed: SSH command timed out".to_string())?
-        .map_err(|e| format!("ssh_connection_failed: {}", e))?;
+    let output = process::output(command, Duration::from_secs(timeout_secs), stdin_payload).await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -400,13 +371,27 @@ pub async fn test_connection(server_id: &str) -> Result<String, String> {
     }
 }
 
-async fn read_remote_config_toml(server: &SshServer) -> Result<Option<String>, String> {
-    let script = r#"set -eu
+const REMOTE_CODEX_HOME_SCRIPT: &str = r#"set -eu
 codex_home=$1
 case "$codex_home" in
   "~") codex_home="$HOME" ;;
-  "~/"*) codex_home="$HOME/${{codex_home#~/}}" ;;
+  "~/"*) codex_home="$HOME/${codex_home#\~/}" ;;
 esac
+"#;
+
+async fn run_ssh_script(server: &SshServer, body: &str) -> Result<String, String> {
+    let home = crate::modules::codex_ssh::shell_single_quote(&server.codex_home);
+    run_ssh(
+        server,
+        SYNC_TIMEOUT_SECS,
+        &["sh", "-s", "--", &home],
+        Some([REMOTE_CODEX_HOME_SCRIPT, body].concat()),
+    )
+    .await
+}
+
+async fn read_remote_config_toml(server: &SshServer) -> Result<Option<String>, String> {
+    let script = r#"
 target="$codex_home/config.toml"
 if [ -f "$target" ]; then
   printf '__COCKPIT_EXISTS__\n'
@@ -418,14 +403,9 @@ else
   printf '__COCKPIT_MISSING__\n'
 fi
 "#;
-    let output = run_ssh(
-        server,
-        SYNC_TIMEOUT_SECS,
-        &["sh", "-s", "--", &server.codex_home],
-        Some(script.to_string()),
-    )
-    .await
-    .map_err(|e| format!("ssh_remote_read_failed: {}", sanitize_error(e)))?;
+    let output = run_ssh_script(server, script)
+        .await
+        .map_err(|e| format!("ssh_remote_read_failed: {}", sanitize_error(e)))?;
     if let Some(rest) = output.strip_prefix("__COCKPIT_EXISTS__\n") {
         return Ok(Some(rest.to_string()));
     }
@@ -450,24 +430,24 @@ async fn upload_and_verify_bundle(
         ));
     }
     let script = format!(
-        r#"set -eu
-codex_home=$1
-case "$codex_home" in
-  "~") codex_home="$HOME" ;;
-  "~/"*) codex_home="$HOME/${{codex_home#~/}}" ;;
-esac
-mkdir -p "$codex_home"
+        r#"umask 077
+mkdir -p -- "$codex_home"
 chmod 700 "$codex_home" 2>/dev/null || true
-tmp_dir="$codex_home/.cockpit-codex-sync.$$"
-rm -rf "$tmp_dir"
-mkdir -p "$tmp_dir"
-cleanup() {{ rm -rf "$tmp_dir"; }}
+tmp_dir="$(mktemp -d "$codex_home/.cockpit-codex-sync.XXXXXXXX")"
+cleanup() {{ rm -rf -- "$tmp_dir"; }}
 trap cleanup EXIT INT TERM
-cat <<'__COCKPIT_CODEX_PAYLOAD__' | while IFS='	' read -r rel mode expected encoded; do
-{payload}__COCKPIT_CODEX_PAYLOAD__
+hash_file() {{
+  if command -v sha256sum >/dev/null 2>&1; then
+    digest="$(sha256sum "$1")" || return 1
+  else
+    digest="$(shasum -a 256 "$1")" || return 1
+  fi
+  printf '%s' "${{digest%% *}}"
+}}
+while IFS='	' read -r rel mode expected encoded; do
   [ -n "$rel" ] || continue
   case "$rel" in
-    auth.json|config.toml|.cockpit_codex_auth.json) ;;
+    auth.json|config.toml|.cockpit_codex_auth.json|cockpit-model-catalog.json) ;;
     *) printf 'invalid relative path: %s\n' "$rel" >&2; exit 4 ;;
   esac
   tmp="$tmp_dir/$rel"
@@ -475,26 +455,27 @@ cat <<'__COCKPIT_CODEX_PAYLOAD__' | while IFS='	' read -r rel mode expected enco
   if ! printf '%s' "$encoded" | base64 -d > "$tmp" 2>/dev/null; then
     printf '%s' "$encoded" | base64 -D > "$tmp"
   fi
-  chmod "$mode" "$tmp" 2>/dev/null || true
-  mv "$tmp" "$target"
-  chmod "$mode" "$target" 2>/dev/null || true
-  actual="$(sha256sum "$target" 2>/dev/null | awk '{{print $1}}' || shasum -a 256 "$target" | awk '{{print $1}}')"
+  [ ! -d "$target" ]
+  chmod "$mode" "$tmp"
+  actual="$(hash_file "$tmp")"
   if [ "$actual" != "$expected" ]; then
     printf 'hash mismatch for %s\n' "$rel" >&2
     exit 5
   fi
-  printf '%s\t%s\n' "$rel" "$actual"
+done <<'__COCKPIT_CODEX_PAYLOAD__'
+{payload}__COCKPIT_CODEX_PAYLOAD__
+for rel in auth.json .cockpit_codex_auth.json cockpit-model-catalog.json config.toml; do
+  tmp="$tmp_dir/$rel"
+  [ -f "$tmp" ] || continue
+  target="$codex_home/$rel"
+  mv -f -- "$tmp" "$target"
+  printf '%s\t%s\n' "$rel" "$(hash_file "$target")"
 done
 "#
     );
-    let output = run_ssh(
-        server,
-        SYNC_TIMEOUT_SECS,
-        &["sh", "-s", "--", &server.codex_home],
-        Some(script),
-    )
-    .await
-    .map_err(|e| format!("ssh_remote_write_failed: {}", sanitize_error(e)))?;
+    let output = run_ssh_script(server, &script)
+        .await
+        .map_err(|e| format!("ssh_remote_write_failed: {}", sanitize_error(e)))?;
 
     for file in &bundle.files {
         let verified = output
@@ -508,75 +489,6 @@ done
         }
     }
     Ok(())
-}
-
-/// 远端刷新 Codex app-server：daemon restart 必须有硬超时，避免整段 SSH 被挂死。
-fn reload_app_server_script() -> &'static str {
-    r#"set +e
-# 1) 优先 daemon restart，但限制 5s，防止 codex CLI 卡住拖垮同步
-if command -v codex >/dev/null 2>&1; then
-  if command -v timeout >/dev/null 2>&1; then
-    timeout 5 codex app-server daemon restart >/dev/null 2>&1
-    rc=$?
-  else
-    codex app-server daemon restart >/dev/null 2>&1
-    rc=$?
-  fi
-  if [ "${rc:-1}" -eq 0 ]; then
-    printf 'daemon-restarted\n'
-    exit 0
-  fi
-fi
-
-# 2) 尝试结束仍在跑的 app-server（没有则直接成功）
-pids="$(ps -u "$(id -u)" -o pid= -o args= 2>/dev/null | awk '
-/codex app-server --listen/ || /codex app-server proxy/ { print $1 }
-' || true)"
-pids="$(printf '%s\n' "$pids" | tr -s '[:space:]' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-if [ -z "$pids" ]; then
-  printf 'no-app-server\n'
-  exit 0
-fi
-
-# shellcheck disable=SC2086
-kill -TERM $pids 2>/dev/null || true
-sleep 1
-for pid in $pids; do
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -KILL "$pid" 2>/dev/null || true
-  fi
-done
-printf 'app-server-terminated\n'
-exit 0
-"#
-}
-
-async fn reload_remote_codex_app_server(server: &SshServer) -> Result<(), String> {
-    let output = run_ssh(
-        server,
-        APP_SERVER_RELOAD_TIMEOUT_SECS,
-        &["sh", "-s"],
-        Some(reload_app_server_script().to_string()),
-    )
-    .await
-    .map_err(|e| format!("ssh_remote_app_server_reload_failed: {}", sanitize_error(e)))?;
-
-    let status = output
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    if matches!(
-        status,
-        "daemon-restarted" | "app-server-terminated" | "no-app-server"
-    ) {
-        Ok(())
-    } else {
-        Err(format!(
-            "ssh_remote_app_server_reload_failed: unexpected reload response: {}",
-            sanitize_error(status)
-        ))
-    }
 }
 
 fn result_from_status(server: &SshServer, status: SshCodexSyncStatus) -> SshCodexSyncResult {
@@ -597,41 +509,81 @@ fn persist_sync_status(
     server_id: &str,
     status: SshCodexSyncStatus,
 ) -> Result<SshCodexSyncResult, String> {
-    let mut store = load_store()?;
-    let index = store
-        .servers
-        .iter()
-        .position(|server| server.id == server_id)
-        .ok_or_else(|| format!("SSH server not found: {}", server_id))?;
-    store.servers[index].last_sync = Some(status.clone());
-    store.servers[index].updated_at = now_timestamp();
-    let result = result_from_status(&store.servers[index], status);
-    save_store(&store)?;
-    Ok(result)
+    let list = store::update(&store_path()?, |store| {
+        let server = store.servers.iter_mut().find(|server| server.id == server_id)
+            .ok_or_else(|| format!("SSH server not found: {server_id}"))?;
+        server.last_sync = Some(status.clone());
+        server.updated_at = now_timestamp();
+        Ok(())
+    })?;
+    let server = list.servers.iter().find(|server| server.id == server_id)
+        .ok_or_else(|| format!("SSH server not found: {server_id}"))?;
+    Ok(result_from_status(server, status))
 }
 
-async fn sync_account_to_server(server: SshServer, account: &CodexAccount) -> SshCodexSyncResult {
-    let synced_at = now_timestamp();
-    let sync_attempt = async {
-        validate_server(&server)?;
-        let existing_config = read_remote_config_toml(&server).await?;
-        let bundle =
-            codex_account::build_projection_bundle_for_remote(account, existing_config.as_deref())
-                .map_err(|e| format!("codex_bundle_failed: {}", sanitize_error(e)))?;
-        // 鉴权落盘 + 校验是硬条件
-        upload_and_verify_bundle(&server, &bundle).await?;
-        // reload 是软条件：远端没 codex / 进程卡死 / 超时不应把已成功写入判失败
-        if let Err(reload_error) = reload_remote_codex_app_server(&server).await {
-            logger::log_warn(&format!(
-                "[Codex SSH] 远端 app-server 刷新失败（鉴权已写入）: server_id={}, error={}",
-                server.id, reload_error
-            ));
-        }
-        Ok::<_, String>(bundle)
+async fn ensure_sync_target(
+    server: &SshServer,
+    account: &CodexAccount,
+    api_route: Option<&api_service::SyncRoute<'_>>,
+) -> Result<(), String> {
+    ensure_current_sync_account(account)?;
+    if let Some(route) = api_route {
+        route.verify_forward(server).await?;
     }
-    .await;
+    Ok(())
+}
 
-    let status = match sync_attempt {
+async fn project_remote_profile(
+    server: &SshServer,
+    account: &CodexAccount,
+    api_route: Option<&api_service::SyncRoute<'_>>,
+) -> Result<codex_account::CodexAccountProjectionBundle, String> {
+    ensure_sync_target(server, account, api_route).await?;
+    validate_server(server)?;
+    let existing_config = read_remote_config_toml(server).await?;
+    let catalog = api_route
+        .map(|_| codex_local_access::api_service_model_catalog_for_ssh())
+        .transpose()?
+        .flatten();
+    let bundle = codex_account::build_projection_bundle_for_remote(
+        account,
+        existing_config.as_deref(),
+        catalog.as_deref(),
+    )
+    .map_err(|e| format!("codex_bundle_failed: {}", sanitize_error(e)))?;
+    ensure_sync_target(server, account, api_route).await?;
+    upload_and_verify_bundle(server, &bundle).await?;
+    ensure_sync_target(server, account, api_route).await?;
+    Ok(bundle)
+}
+
+async fn refresh_remote_client(
+    server: &SshServer,
+    account: &CodexAccount,
+    wait_for_desktop: bool,
+) -> Option<String> {
+    match crate::modules::codex_app_injection::refresh_ssh_connection(
+        server, account, wait_for_desktop,
+    ).await {
+        Ok(true) => {
+            logger::log_info(&format!(
+                "[Codex SSH] 客户端连接已重连并确认凭据: server_id={}", server.id,
+            ));
+            None
+        }
+        Ok(false) => None,
+        Err(error) => Some(format!("ssh_connection_refresh_failed: {}", sanitize_error(error))),
+    }
+}
+
+async fn sync_account_to_server(
+    server: SshServer,
+    account: &CodexAccount,
+    wait_for_desktop: bool,
+    api_route: Option<&api_service::SyncRoute<'_>>,
+) -> SshCodexSyncResult {
+    let synced_at = now_timestamp();
+    let status = match project_remote_profile(&server, account, api_route).await {
         Ok(bundle) => SshCodexSyncStatus {
             account_id: bundle.account_id,
             account_email: bundle.account_email,
@@ -639,7 +591,7 @@ async fn sync_account_to_server(server: SshServer, account: &CodexAccount) -> Ss
             bundle_hash: bundle.bundle_hash,
             synced_at,
             verified: true,
-            error: None,
+            error: refresh_remote_client(&server, account, wait_for_desktop).await,
         },
         Err(error) => SshCodexSyncStatus {
             account_id: account.id.clone(),
@@ -652,6 +604,20 @@ async fn sync_account_to_server(server: SshServer, account: &CodexAccount) -> Ss
         },
     };
 
+    // A switch may finish while SSH is in flight. The next serialized worker
+    // will write the current credentials; never publish the older status.
+    if ensure_current_sync_account(account).is_err() {
+        return result_from_status(&server, status);
+    }
+    if let Some(route) = api_route {
+        if route.verify(&server).await.is_err() {
+            return result_from_status(&server, status);
+        }
+    }
+    publish_sync_status(&server, status)
+}
+
+fn publish_sync_status(server: &SshServer, status: SshCodexSyncStatus) -> SshCodexSyncResult {
     match persist_sync_status(&server.id, status.clone()) {
         Ok(result) => result,
         Err(error) => {
@@ -659,7 +625,7 @@ async fn sync_account_to_server(server: SshServer, account: &CodexAccount) -> Ss
                 "[Codex SSH] 保存同步状态失败: server_id={}, error={}",
                 server.id, error
             ));
-            result_from_status(&server, status)
+            result_from_status(server, status)
         }
     }
 }
@@ -667,8 +633,7 @@ async fn sync_account_to_server(server: SshServer, account: &CodexAccount) -> Ss
 pub async fn sync_current_account_to_server(
     server_id: Option<String>,
 ) -> Result<SshCodexSyncResult, String> {
-    let account = codex_account::get_current_account()
-        .ok_or_else(|| "codex_bundle_failed: no current Codex account".to_string())?;
+    let _guard = ACCOUNT_SYNC_LOCK.lock().await;
     let store = load_store()?;
     let server = if let Some(server_id) = server_id
         .as_deref()
@@ -682,29 +647,50 @@ pub async fn sync_current_account_to_server(
             .cloned()
             .ok_or_else(|| format!("SSH server not found: {}", server_id))?
     } else {
-        selected_server_from_store(&store)
+        if store.selected_server_ids.len() != 1 {
+            return Err("ssh_target_required: specify one SSH server for manual sync".into());
+        }
+        store.servers.iter().find(|s| store.selected_server_ids.contains(&s.id)).cloned()
             .ok_or_else(|| "ssh_not_configured: no selected SSH server".to_string())?
     };
-    Ok(sync_account_to_server(server, &account).await)
+    if api_service::is_bound() {
+        let service = codex_local_access::running_api_service_for_ssh().await
+            .ok_or("ssh_tunnel_failed: Codex API Service is not running")?;
+        let automatic = store::switch_targets(&store).iter().any(|target| target.id == server.id);
+        return Ok(api_service::sync_server(server, &service, automatic, false).await);
+    }
+    let account = codex_account::get_current_account()
+        .ok_or_else(|| "codex_bundle_failed: no current Codex account".to_string())?;
+    Ok(sync_account_to_server(server, &account, false, None).await)
 }
 
-pub async fn sync_selected_server_after_codex_switch(
+pub async fn sync_selected_servers_after_codex_switch(
     account: &CodexAccount,
-) -> Option<SshCodexSyncResult> {
+    wait_for_desktop: bool,
+    mut publish: impl FnMut(SshCodexSyncResult),
+) {
+    let _guard = ACCOUNT_SYNC_LOCK.lock().await;
+    if ensure_current_sync_account(account).is_err() { return; }
     let store = match load_store() {
         Ok(store) => store,
         Err(error) => {
             logger::log_warn(&format!("[Codex SSH] 读取 SSH 服务器配置失败: {}", error));
-            return None;
+            return;
         }
     };
-    let Some(server) = selected_server_from_store(&store) else {
-        return None;
-    };
-    if !server.sync_on_codex_switch {
-        return None;
+    let result = batch::run(store::switch_targets(&store),
+        || ensure_current_sync_account(account).is_ok(),
+        |server| load_store().map(|latest|
+            store::switch_targets(&latest).iter().any(|target| target.id == server.id)),
+        |server| sync_account_to_server(server, account, wait_for_desktop, None), &mut publish).await;
+    if let Err((server, error)) = result {
+        logger::log_warn(&format!("[Codex SSH] 无法回读同步目标，停止当前队列: {}", sanitize_error(&error)));
+        publish(result_from_status(&server, SshCodexSyncStatus {
+            account_id: account.id.clone(), account_email: account.email.clone(),
+            token_generation: account.token_generation, bundle_hash: String::new(),
+            synced_at: now_timestamp(), verified: false, error: Some(sanitize_error(error)),
+        }));
     }
-    Some(sync_account_to_server(server, account).await)
 }
 
 #[cfg(test)]
@@ -799,17 +785,6 @@ mod tests {
     }
 
     #[test]
-    fn app_server_reload_script_restarts_or_terminates_codex_app_server() {
-        let script = reload_app_server_script();
-        assert!(script.contains("codex app-server daemon restart"));
-        assert!(script.contains("timeout 5 codex app-server daemon restart"));
-        assert!(script.contains("codex app-server --listen"));
-        assert!(script.contains("codex app-server proxy"));
-        assert!(script.contains("no-app-server"));
-        assert!(!script.contains("pkill"));
-    }
-
-    #[test]
     fn sanitize_error_redacts_secret_values() {
         let error = r#"access_token=abc123 refresh_token: 'def456' {"id_token":"ghi789","OPENAI_API_KEY":"sk-test"}"#;
         let sanitized = sanitize_error(error);
@@ -849,8 +824,8 @@ mod tests {
             last_sync: None,
         };
         let store = SshServerStore {
-            version: STORE_VERSION.to_string(),
-            selected_server_id: Some(server.id.clone()),
+            version: "2".to_string(),
+            selected_server_ids: vec![server.id.clone()],
             servers: vec![server.clone()],
         };
         save_store(&store).expect("write live SSH server store");

@@ -6,12 +6,42 @@ use super::contract::ServiceError;
 
 #[path = "codex_wire_calls.rs"]
 mod calls;
+#[path = "codex_wire_headers.rs"]
+mod final_headers;
 #[path = "codex_wire_lite.rs"]
 mod lite;
 #[path = "codex_wire_schema.rs"]
 mod schema;
+pub(super) use final_headers::{finalize_routing_hint, ROUTING_HINT};
 
 pub(super) const LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
+
+pub(super) fn responses_lite(headers: &HeaderMap, body: &Value) -> bool {
+    headers
+        .get(LITE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+        || lite::metadata_enabled(body)
+}
+
+/// CPA applies these helpers after SIWC request rules as well. This public
+/// adapter uses upstream HTTP even when the downstream connection is a socket.
+/// It must not inherit backend defaults, hosted-tool filtering or backend IDs.
+pub(super) fn normalize_plan_tools(body: &mut Value, responses_lite: bool) {
+    if responses_lite {
+        body["parallel_tool_calls"] = json!(false);
+    } else if body.get("parallel_tool_calls").is_some()
+        && !body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty())
+    {
+        if let Some(body) = body.as_object_mut() {
+            body.remove("parallel_tool_calls");
+        }
+    }
+    schema::normalize_tools(body);
+}
 
 /// Run after the host's image policy and identity mapping, for the selected route.
 /// Third-party API-key payloads retain their generation settings and tool schemas.
@@ -33,6 +63,18 @@ pub(super) fn normalize_websocket(
     normalize_inner(headers, body, chatgpt, false, true)
 }
 
+/// OpenAI steering accepts only its protocol fields, including API-key routes.
+/// Keep client correlation IDs locally; unrelated vendor extensions stay opaque.
+pub(super) fn normalize_steering(body: &mut Value, chatgpt: bool, endpoint: &str) {
+    let public_openai = reqwest::Url::parse(endpoint).is_ok_and(|url| matches!(url.scheme(), "https" | "wss")
+        && url.host_str().is_some_and(|host| host == "api.openai.com" || host.ends_with(".api.openai.com")));
+    if (chatgpt || public_openai) && body["type"] == "response.steer" {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("event_id");
+        }
+    }
+}
+
 fn normalize_inner(
     headers: &mut HeaderMap,
     body: &mut Value,
@@ -40,6 +82,10 @@ fn normalize_inner(
     compact: bool,
     websocket: bool,
 ) -> Result<(), ServiceError> {
+    if chatgpt {
+        super::codex_hosted_images::validate(headers, body)?;
+        super::codex_hosted_images::normalize(body);
+    }
     let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
     let Some(object) = body.as_object_mut() else {
         return Err(ServiceError::new(
@@ -61,7 +107,9 @@ fn normalize_inner(
         }
         object.insert("stream".into(), json!(true));
         object.insert("store".into(), json!(false));
-        object.insert("parallel_tool_calls".into(), json!(true));
+        if object.get("parallel_tool_calls") != Some(&Value::Bool(false)) {
+            object.insert("parallel_tool_calls".into(), json!(true));
+        }
         let sources = object
             .get("include")
             .and_then(Value::as_array)
@@ -82,7 +130,6 @@ fn normalize_inner(
             },
         );
         for field in [
-            "max_output_tokens",
             "max_completion_tokens",
             "temperature",
             "top_p",
@@ -144,12 +191,12 @@ fn normalize_inner(
         normalize_builtin_tools(body);
     }
     calls::normalize(body);
+    super::responses_tool_history::strip_legacy_codex_item_ids(body);
     let object = body.as_object_mut().expect("Object checked above");
-    if object.get("instructions").is_none_or(|value| {
-        value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty())
-    }) {
+    if object.get("instructions").is_none_or(Value::is_null) {
         object.insert("instructions".into(), json!(""));
     }
+    super::responses_tool_history::normalize_empty_function_arguments(body);
     let metadata_lite = lite::metadata_enabled(body);
     let header_lite = headers.contains_key(LITE_HEADER);
     let explicit_lite = headers
@@ -172,8 +219,11 @@ fn normalize_inner(
     if !compact && (header_lite || metadata_lite) {
         body["parallel_tool_calls"] = json!(false);
         if lite::uses_image(body) {
-            // Go promotes explicit image requests to full Responses rather than discarding them.
-            headers.remove(LITE_HEADER);
+            // Optional image declarations never change the selected protocol.
+            // Forced hosted images were rejected before any mutation above.
+            if metadata_lite && !header_lite {
+                headers.insert(LITE_HEADER, axum::http::HeaderValue::from_static("true"));
+            }
         } else {
             lite::filter(body);
             if metadata_lite && !header_lite {

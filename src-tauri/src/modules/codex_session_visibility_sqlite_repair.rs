@@ -38,9 +38,10 @@ fn count_sqlite_rows_to_update_for_options(
     };
     for db_path in sqlite_candidate_paths_for_options(data_dir, options) {
         let item = count_sqlite_rows_to_update_for_db(
+            data_dir,
             &db_path,
             target_provider,
-            options.sidebar_visible_only,
+            options,
             facts.as_ref(),
             selection,
         )?;
@@ -51,9 +52,10 @@ fn count_sqlite_rows_to_update_for_options(
 }
 
 fn count_sqlite_rows_to_update_for_db(
+    data_dir: &Path,
     db_path: &Path,
     target_provider: &str,
-    sidebar_visible_only: bool,
+    options: CodexSessionVisibilityRepairOptions,
     facts: Option<&RolloutThreadFacts>,
     selection: &RepairTargetSelection,
 ) -> Result<SqliteProviderScan, String> {
@@ -105,15 +107,20 @@ fn count_sqlite_rows_to_update_for_db(
         });
     };
     let mut count = 0i64;
-    if let Some(where_clause) = build_threads_repair_where_clause(columns, sidebar_visible_only) {
-        if let Some(facts) = facts {
+    if let Some(where_clause) = build_threads_repair_where_clause(columns, options.sidebar_visible_only) {
+        let rollout_root = (matches!(options.mode, CodexSessionVisibilityRepairMode::Quick)
+            && columns.id
+            && columns.rollout_path)
+            .then_some(data_dir);
+        if facts.is_some() || rollout_root.is_some() {
             count += collect_eligible_thread_ids_for_repair(
                 &connection,
                 columns,
                 &where_clause,
                 target_provider,
                 selection,
-                &facts.subagent_thread_ids,
+                facts.map(|facts| &facts.subagent_thread_ids),
+                rollout_root,
             )?
             .len() as i64;
         } else if let Some(session_ids) = selection.session_ids() {
@@ -252,9 +259,10 @@ fn update_sqlite_provider_for_options(
     let mut total = 0usize;
     for db_path in sqlite_candidate_paths_for_options(data_dir, options) {
         total += update_sqlite_provider_for_db(
+            data_dir,
             &db_path,
             target_provider,
-            options.sidebar_visible_only,
+            options,
             facts.as_ref(),
             selection,
         )?;
@@ -263,9 +271,10 @@ fn update_sqlite_provider_for_options(
 }
 
 fn update_sqlite_provider_for_db(
+    data_dir: &Path,
     db_path: &Path,
     target_provider: &str,
-    sidebar_visible_only: bool,
+    options: CodexSessionVisibilityRepairOptions,
     facts: Option<&RolloutThreadFacts>,
     selection: &RepairTargetSelection,
 ) -> Result<usize, String> {
@@ -322,16 +331,21 @@ fn update_sqlite_provider_for_db(
         .transaction()
         .map_err(|error| format_sqlite_write_error(db_path, &error))?;
     let mut updated_rows = 0usize;
-    if let Some(where_clause) = build_threads_repair_where_clause(columns, sidebar_visible_only) {
+    if let Some(where_clause) = build_threads_repair_where_clause(columns, options.sidebar_visible_only) {
         let set_clause = build_threads_repair_set_clause(columns);
-        if let Some(facts) = facts {
+        let rollout_root = (matches!(options.mode, CodexSessionVisibilityRepairMode::Quick)
+            && columns.id
+            && columns.rollout_path)
+            .then_some(data_dir);
+        if facts.is_some() || rollout_root.is_some() {
             let thread_ids = collect_eligible_thread_ids_for_repair(
                 &transaction,
                 columns,
                 &where_clause,
                 target_provider,
                 selection,
-                &facts.subagent_thread_ids,
+                facts.map(|facts| &facts.subagent_thread_ids),
+                rollout_root,
             )?;
             if columns.model_provider {
                 let sql = format!("UPDATE threads SET {set_clause} WHERE id = ?2");
@@ -538,40 +552,49 @@ fn collect_eligible_thread_ids_for_repair(
     where_clause: &str,
     target_provider: &str,
     selection: &RepairTargetSelection,
-    excluded_thread_ids: &HashSet<String>,
+    excluded_thread_ids: Option<&HashSet<String>>,
+    rollout_root: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     if !columns.id {
         return Ok(Vec::new());
     }
-    let sql = format!("SELECT id FROM threads WHERE {where_clause}");
+    let rollout_column = if rollout_root.is_some() {
+        "rollout_path"
+    } else {
+        "NULL"
+    };
+    let sql = format!("SELECT id, {rollout_column} FROM threads WHERE {where_clause}");
     let mut statement = connection
         .prepare(&sql)
         .map_err(|error| format!("准备 SQLite 会话筛选失败: {}", error))?;
     let mut ids = Vec::new();
-    if columns.model_provider {
-        let rows = statement
-            .query_map([target_provider], |row| row.get::<_, String>(0))
-            .map_err(|error| format!("查询 SQLite 会话筛选失败: {}", error))?;
-        for row in rows {
-            let thread_id = row.map_err(|error| format!("读取 SQLite 会话筛选失败: {}", error))?;
-            if selection.includes_session_id(&thread_id)
-                && !excluded_thread_ids.contains(&thread_id)
+    let params = rusqlite::params_from_iter(columns.model_provider.then_some(target_provider));
+    let rows = statement
+        .query_map(params, |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(|error| format!("查询 SQLite 会话筛选失败: {}", error))?;
+    for row in rows {
+        let (thread_id, rollout_path) =
+            row.map_err(|error| format!("读取 SQLite 会话筛选失败: {}", error))?;
+        if !selection.includes_session_id(&thread_id)
+            || excluded_thread_ids.is_some_and(|ids| ids.contains(&thread_id))
+        {
+            continue;
+        }
+        if let Some(root) = rollout_root {
+            let Some(rollout_path) = rollout_path else {
+                continue;
+            };
+            let path = resolve_rollout_path(root, &rollout_path);
+            if !path.is_file()
+                && !(path.extension().is_some_and(|ext| ext == "jsonl")
+                    && path.with_extension("jsonl.zst").is_file())
             {
-                ids.push(thread_id);
+                continue;
             }
         }
-    } else {
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|error| format!("查询 SQLite 会话筛选失败: {}", error))?;
-        for row in rows {
-            let thread_id = row.map_err(|error| format!("读取 SQLite 会话筛选失败: {}", error))?;
-            if selection.includes_session_id(&thread_id)
-                && !excluded_thread_ids.contains(&thread_id)
-            {
-                ids.push(thread_id);
-            }
-        }
+        ids.push(thread_id);
     }
     Ok(ids)
 }
@@ -582,6 +605,7 @@ struct CatalogThreadRecord {
     display_title: String,
     source_created_at: f64,
     source_updated_at: f64,
+    source_recency_at: Option<f64>,
     cwd: String,
     source_kind: String,
     source_detail: String,
@@ -737,13 +761,14 @@ fn collect_catalog_thread_records(
         };
         let created = sqlite_time_expr(&columns, "created_at", "created_at_ms");
         let updated = sqlite_time_expr(&columns, "updated_at", "updated_at_ms");
+        let recency = sqlite_time_expr(&columns, "recency_at", "recency_at_ms");
         let cwd = sqlite_text_expr(&columns, "cwd", "''");
         let source = sqlite_text_expr(&columns, "source", "''");
         let git_branch = sqlite_text_expr(&columns, "git_branch", "NULL");
         let thread_source = sqlite_text_expr(&columns, "thread_source", "NULL");
         let project_id = sqlite_text_expr(&columns, "project_id", "NULL");
         let sql = format!(
-            "SELECT id, {title}, {created}, {updated}, {cwd}, {source}, {git_branch}, {thread_source}, {project_id} FROM threads WHERE COALESCE(id, '') <> ''"
+            "SELECT id, {title}, {created}, {updated}, {cwd}, {source}, {git_branch}, {thread_source}, {project_id}, NULLIF({recency}, 0) FROM threads WHERE COALESCE(id, '') <> ''"
         );
         let mut statement = connection
             .prepare(&sql)
@@ -761,11 +786,12 @@ fn collect_catalog_thread_records(
                     git_branch: row.get::<_, Option<String>>(6).unwrap_or(None),
                     thread_source: row.get::<_, Option<String>>(7).unwrap_or(None),
                     project_id: row.get::<_, Option<String>>(8).unwrap_or(None),
+                    source_recency_at: row.get(9)?,
                 })
             })
             .map_err(|error| format!("查询会话目录修复数据失败 ({}): {error}", path.display()))?;
         for row in rows {
-            let record = row.map_err(|error| {
+            let mut record = row.map_err(|error| {
                 format!("读取会话目录修复数据失败 ({}): {error}", path.display())
             })?;
             if !selection.includes_session_id(&record.id) {
@@ -788,14 +814,23 @@ fn collect_catalog_thread_records(
                 non_root_ids.insert(record.id.clone());
                 continue;
             }
-            let replace = records
-                .get(&record.id)
-                .map(|current: &CatalogThreadRecord| {
-                    record.source_updated_at > current.source_updated_at
-                })
-                .unwrap_or(true);
-            if replace {
-                records.insert(record.id.clone(), record);
+            match records.entry(record.id.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let current: &mut CatalogThreadRecord = entry.get_mut();
+                    let recency = [current.source_recency_at, record.source_recency_at]
+                        .into_iter()
+                        .flatten()
+                        .reduce(f64::max);
+                    if record.source_updated_at > current.source_updated_at {
+                        record.source_recency_at = recency;
+                        *current = record;
+                    } else {
+                        current.source_recency_at = recency;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(record);
+                }
             }
         }
     }
@@ -884,26 +919,40 @@ fn repair_local_thread_catalog_for_options(
                 })?;
         }
 
+        let mut assignments = vec!["model_provider = ?1".to_string()];
+        let mut predicates = vec!["COALESCE(model_provider, '') <> ?1"];
+        if columns.contains("missing_candidate") {
+            assignments.push("missing_candidate = 0".to_string());
+            predicates.push("COALESCE(missing_candidate, 0) <> 0");
+        }
+        let has_recency = columns.contains("source_recency_at");
+        if has_recency {
+            // Earlier repairs copied source_updated_at into source_recency_at.
+            // Keep independently observed activity times in existing catalog rows.
+            let stale_recency = "source_recency_at = source_updated_at AND source_recency_at <> ?4";
+            assignments.push(format!(
+                "source_recency_at = CASE WHEN {stale_recency} THEN ?4 ELSE source_recency_at END"
+            ));
+            predicates.push(stale_recency);
+        }
+        let update_sql = format!(
+            "UPDATE local_thread_catalog SET {} WHERE host_id = ?2 AND thread_id = ?3 AND ({})",
+            assignments.join(", "),
+            predicates.join(" OR "),
+        );
         for record in records.values() {
-            let mut assignments = vec!["model_provider = ?1"];
-            if columns.contains("missing_candidate") {
-                assignments.push("missing_candidate = 0");
-            }
-            let update_sql = format!(
-                "UPDATE local_thread_catalog SET {} WHERE host_id = ?2 AND thread_id = ?3 AND (COALESCE(model_provider, '') <> ?1{})",
-                assignments.join(", "),
-                if columns.contains("missing_candidate") {
-                    " OR COALESCE(missing_candidate, 0) <> 0"
-                } else {
-                    ""
-                }
-            );
-            let updated = transaction
-                .execute(
+            let updated = if has_recency {
+                transaction.execute(
+                    &update_sql,
+                    (target_provider, host_id.as_str(), record.id.as_str(), record.source_recency_at),
+                )
+            } else {
+                transaction.execute(
                     &update_sql,
                     (target_provider, host_id.as_str(), record.id.as_str()),
                 )
-                .map_err(|error| format!("更新会话目录失败 ({}): {error}", path.display()))?;
+            }
+            .map_err(|error| format!("更新会话目录失败 ({}): {error}", path.display()))?;
             totals.updated_rows += updated;
             if updated > 0 {
                 continue;
@@ -973,7 +1022,7 @@ fn repair_local_thread_catalog_for_options(
                 ("missing_candidate", SqlValue::Integer(0)),
                 (
                     "source_recency_at",
-                    SqlValue::Real(record.source_updated_at),
+                    SqlValue::Real(record.source_recency_at.unwrap_or(record.source_updated_at)),
                 ),
                 ("pending_observed_title", SqlValue::Integer(0)),
             ] {

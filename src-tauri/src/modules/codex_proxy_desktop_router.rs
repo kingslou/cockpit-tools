@@ -5,14 +5,14 @@
 //! never leaves a running desktop process pointing at a retired random port.
 //!
 //! 同一入口兼容 SOCKS5 与 HTTP CONNECT（仅 TCP）。每条新连接都会重新解析当前绑定：有绑定就走 Mihomo 出口，
-//! 未绑定（例如运行中解绑）则直接连客户端给出的目标主机名，出口 IP 与客户端自己直连一致；
+//! 运行中解绑后，旧入口拒绝新连接；重启恢复客户端原设置或明确的直连设置。
 //! UDP/QUIC 由客户端按 SOCKS 代理语义处理（Chromium 不会把 UDP 交给 SOCKS 入口），因此
 //! 这种链路不能描述成与“完全直连”等价。
 //!
 //! 启动时只为**已有生效出口**（独立绑定或统一代理）的账号安装入口：未绑定账号若也被注入
 //! 本地入口，会替代应用全局代理环境变量、用户自定义的 `--proxy-server`/PAC 参数与系统代理，
 //! 属于静默改变出口。因此未绑定账号保持原有启动参数，首次绑定后需要重启一次，之后换节点、
-//! 换策略或解绑都不再需要重启。显式“不使用代理”的新启动不安装入口，
+//! 换策略可复用入口；解绑或切换代理模式需要重启。显式“强制直连”的新启动不安装入口，
 //! 由启动层清除代理环境并强制客户端直连；旧客户端需重启才能脱离本地入口。
 //!
 //! 端口属于账号入口而不是某次内核：分配结果持久化在应用数据目录的
@@ -302,10 +302,10 @@ async fn route_port(account_id: &str) -> Option<u16> {
     ROUTES.lock().await.get(account_id).copied()
 }
 
-/// Returns the same loopback URL for an account throughout this host process, and the
+/// Returns the same loopback port for an account throughout this host process, and the
 /// recorded port after a host restart. The entry only needs to be installed once per
 /// process; each connection resolves the current binding on its own.
-pub async fn ensure(account_id: &str) -> Result<Option<String>, String> {
+pub async fn ensure(account_id: &str) -> Result<Option<u16>, String> {
     let account_id = account_id.trim();
     if account_id.is_empty() {
         return Ok(None);
@@ -335,7 +335,7 @@ async fn ensure_for_account(
     account: &CodexAccount,
     unified_active: bool,
     path: Option<&Path>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<u16>, String> {
     if !codex_account_proxy::eligible(account) {
         return Ok(None);
     }
@@ -353,7 +353,9 @@ async fn ensure_for_account(
 pub(crate) async fn ensure_account_entry(account_id: &str) -> Result<String, String> {
     let path = registry_path()?;
     tokio::time::timeout(Duration::from_secs(25), ensure_route(account_id, Some(&path)))
-        .await.map_err(|_| "PROXY_ENGINE_TIMEOUT".to_string())?
+        .await
+        .map_err(|_| "PROXY_ENGINE_TIMEOUT".to_string())?
+        .map(entry_url)
 }
 
 /// Synchronous, read-only manifest lookup; never creates or waits for a listener.
@@ -365,7 +367,7 @@ pub(crate) fn prepared_url(account_id: &str) -> Result<String, String> {
         .ok_or_else(|| "PROXY_RUNTIME_NOT_READY".to_string())
 }
 
-async fn ensure_route(account_id: &str, path: Option<&Path>) -> Result<String, String> {
+async fn ensure_route(account_id: &str, path: Option<&Path>) -> Result<u16, String> {
     let start = entry_start_lock(account_id).await;
     let _start = start.lock().await;
     let existing = ROUTES.lock().await.get(account_id).copied();
@@ -373,7 +375,7 @@ async fn ensure_route(account_id: &str, path: Option<&Path>) -> Result<String, S
         if entry_status(account_id)
             .is_some_and(|status| status.state == "listening" && status.port == Some(port))
         {
-            return Ok(entry_url(port));
+            return Ok(port);
         }
     }
     let (listener, port) = match install(account_id, path).await {
@@ -385,7 +387,7 @@ async fn ensure_route(account_id: &str, path: Option<&Path>) -> Result<String, S
     };
     spawn_listener(account_id, port, listener);
     ROUTES.lock().await.insert(account_id.to_owned(), port);
-    Ok(entry_url(port))
+    Ok(port)
 }
 
 fn spawn_listener(account_id: &str, port: u16, listener: TcpListener) {
@@ -498,7 +500,14 @@ async fn handle_connection(
     let request = observed_entry.request();
     let upstream = tokio::time::timeout(CONNECT_TIMEOUT, async {
         diagnostic.phase("resolve_route");
-        let target = resolve_desktop_target(account_id).await?;
+        let direct_hosts = super::config::get_codex_proxy_direct_hosts();
+        let target = if super::codex_proxy_direct_hosts::matches(&direct_hosts, &destination.host) {
+            None
+        } else {
+            let target = resolve_desktop_target(account_id).await?;
+            if target.is_none() { return Err("PROXY_BINDING_CHANGED".into()); }
+            target
+        };
         diagnostic.route(target.as_ref().and_then(|(_, lease)| lease.as_ref().map(|tunnel| tunnel.diagnostic_id())), None);
         diagnostic.phase("connect_upstream");
         let target_url = target.as_ref().map(|(url, _)| url.clone());

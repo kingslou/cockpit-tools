@@ -19,9 +19,9 @@ test('live proxy UI never reads legacy raw secrets and retains only backend save
     assert.doesNotMatch(source, /egress_proxy_url/);
   }
   const editor = readFileSync(new URL('../components/codex/useCodexProxyExitEditor.ts', import.meta.url), 'utf8');
-  assert.match(editor, /const updated = await updateCodexProxyAccount\(id, disabled\)/);
+  assert.match(editor, /const updated = await updateCodexProxyAccount\(id, disabled, original\)/);
   assert.match(editor, /const updated = await bindProxyCatalog\(id, choice\.sourceId, choice\.itemId, selections \?\? \{\}, choice\.groupId\)/);
-  assert.equal((editor.match(/setOverrides\(\(old\) => \(\{ \.\.\.old, \[id\]: \{ binding: updated\.egress_proxy \?\? null, disabled: updated\.egress_proxy_disabled \?\? false \} \}\)\)/g) ?? []).length, 2);
+  assert.equal((editor.match(/setOverrides\(\(old\) => \(\{ \.\.\.old, \[id\]: \{ binding: updated\.egress_proxy \?\? null, disabled: updated\.egress_proxy_disabled \?\? false, clientDefaults: updated\.egress_proxy_client_defaults \?\? false \} \}\)\)/g) ?? []).length, 2);
   assert.match(editor, /const checked = scope === 'selection'\s+\? await probeProxyCatalog\(requestId, choice\.sourceId, choice\.itemId, selections \?\? \{\}\)\s+: await testCodexAccountProxy\(id, requestId, null\)/);
   // Saving an unchanged binding stays a no-op instead of rewriting the account.
   assert.match(editor, /if \(operation\.current \|\| !account \|\| account.proxyTargetLoading \|\| account.proxyTargetError \|\| saved \|\| !selectionReady\) return;/);
@@ -72,7 +72,9 @@ test('subscription detection accepts custom HTTPS ports with a subscription path
 
 test('subscription detection does not mistake multiline proxies or credential URLs for a subscription', () => {
   assert.equal(detectProxyInputKind(' https://example.test/sub?token=private '), 'subscription');
-  for (const value of ['https://user:pass@proxy.test:443', 'https://user:pass@proxy.test:8443/sub', 'https://proxy.test:8443', 'https://proxy.test:8443/', 'https://proxy.test', 'http://example.test:8080/sub', 'socks5://u:p@host:1080', 'host:1080:u:p', 'https://one.test/sub\nhttps://two.test/sub']) {
+  assert.equal(detectProxyInputKind('http://example.test:8080/sub'), 'subscription');
+  assert.equal(detectProxyInputKind('https://user:pass@proxy.test:8443/sub'), 'subscription');
+  for (const value of ['https://user:pass@proxy.test:443', 'https://proxy.test:8443', 'https://proxy.test:8443/', 'https://proxy.test', 'socks5://u:p@host:1080', 'host:1080:u:p', 'https://one.test/sub\nhttps://two.test/sub']) {
     assert.equal(detectProxyInputKind(value), 'manual');
   }
 });

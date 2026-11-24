@@ -66,7 +66,14 @@ impl Host for FixtureHost {
                 })
                 .ok_or_else(|| ServiceError::new(503, "no_available_account", "Pool exhausted"))?;
             Ok(Route {
+                continuity_account_id: None,
                 installation_profile: None,
+                official_authorization_revision: None,
+                official_registration_id: None,
+                official_fallback_registration_id: None,
+                official_fallback_authorization_revision: None,
+                authorization_scope_fingerprint: None,
+                official_fallback_failure: None,
                 transport_identity: None,
                 account_id: index.to_string(),
                 owner_id: format!("owner-{index}"),
@@ -77,6 +84,7 @@ impl Host for FixtureHost {
                 proxy_url: None,
                 proxy_route: None,
                 chatgpt: false,
+                chatgpt_plan: false,
                 wire_api: WireApi::Responses,
                 compact_endpoint: None,
                 websocket_endpoint: None,
@@ -120,7 +128,7 @@ async fn upstream(
         events.push(overload());
         events
     } else {
-        vec![created(), completed()]
+        vec![json!({"type":"response.created","response":{"id":format!("account-{index}-response"),"status":"in_progress"}}), completed()]
     };
     if index < host.failing && host.delayed_opening != 0 {
         let rejection = format!("data: {}\n\n", overload());
@@ -240,7 +248,7 @@ async fn run_delayed(
 async fn zero_tries_all_distinct_accounts_positive_limits_include_first_for_stream_and_json() {
     for stream in [true, false] {
         for (limit, expected_calls, expected_status) in
-            [(0, 3, 200), (1, 1, 503), (2, 2, 503), (3, 3, 200)]
+            [(0, 3, 200), (1, 3, 503), (2, 4, 503), (3, 3, 200)]
         {
             let (host, status, text) = run(limit, vec![created()], 2, false, stream).await;
             assert_eq!(status, expected_status, "limit {limit}: {text}");
@@ -254,8 +262,8 @@ async fn zero_tries_all_distinct_accounts_positive_limits_include_first_for_stre
             if status == 200 {
                 assert!(!text.contains("server_is_overloaded"));
                 let requests = host.requests.lock().unwrap();
-                assert_ne!(requests[0].1["session-id"], requests[1].1["session-id"]);
-                assert_ne!(requests[0].1["thread-id"], requests[1].1["thread-id"]);
+                assert_eq!(requests[0].1["session-id"], requests[1].1["session-id"]);
+                assert_eq!(requests[0].1["thread-id"], requests[1].1["thread-id"]);
             }
             assert!(host
                 .failures
@@ -282,10 +290,8 @@ async fn same_account_status_budget_recovers_without_rotating_ids() {
 async fn unlimited_credential_count_stops_when_pool_is_exhausted() {
     let (host, status, _) = run(0, vec![created()], 3, false, true).await;
     assert_eq!(status, 503);
-    assert!(host
-        .calls
-        .iter()
-        .all(|calls| calls.load(Ordering::SeqCst) == 1));
+    assert_eq!(host.calls.iter().map(|calls| calls.load(Ordering::SeqCst)).collect::<Vec<_>>(),
+        vec![1, 1, 3], "try each distinct account, then spend only two same-account fallbacks");
 }
 
 #[tokio::test]
@@ -373,17 +379,23 @@ async fn comments_or_partial_json_do_not_spend_the_response_id_hold_budget() {
         assert_eq!(host.calls[0].load(Ordering::SeqCst), 1);
         assert_eq!(host.calls[1].load(Ordering::SeqCst), 1);
         let requests = host.requests.lock().unwrap();
-        assert_ne!(requests[0].1["session-id"], requests[1].1["session-id"]);
-        assert_ne!(requests[0].1["thread-id"], requests[1].1["thread-id"]);
+        assert_eq!(requests[0].1["session-id"], requests[1].1["session-id"]);
+        assert_eq!(requests[0].1["thread-id"], requests[1].1["thread-id"]);
     }
 }
 
 #[tokio::test]
-async fn published_created_still_prevents_replay_after_the_hold_budget() {
+async fn published_created_retains_pre_business_recovery_after_visibility_budget() {
     let (host, status, text) = run_delayed(0, vec![], 1, false, true, 3).await;
     assert_eq!(status, 200);
-    assert!(text.contains("server_is_overloaded"));
-    assert_eq!(text.matches("response.created").count(), 1);
+    assert!(!text.contains("server_is_overloaded"));
+    assert_eq!(text.matches("response.created").count(), 2);
     assert_eq!(host.calls[0].load(Ordering::SeqCst), 1);
-    assert_eq!(host.calls[1].load(Ordering::SeqCst), 0);
+    assert_eq!(host.calls[1].load(Ordering::SeqCst), 1);
 }
+
+#[path = "nonofficial_pre_business_http_tests.rs"]
+mod nonofficial_pre_business_http_tests;
+
+#[path = "overload_http_tests.rs"]
+mod overload_http_tests;

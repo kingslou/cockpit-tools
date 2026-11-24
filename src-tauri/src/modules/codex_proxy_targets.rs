@@ -1,5 +1,5 @@
-//! Ordinary proxy command adapters for desktop-only API identities.
-//! API accounts remain excluded from upstream account proxy eligibility.
+//! Proxy command adapters for API identities with a separate binding store.
+//! API-key accounts share the entry with API requests; the service card is desktop-only.
 use super::{codex_client_proxy as desktop, codex_proxy_runtime as runtime};
 use crate::models::codex::CodexAccount;
 
@@ -40,6 +40,7 @@ pub async fn view(raw: &str) -> Result<desktop::TargetView, String> {
             account.plan_type = source.plan_type;
             account.egress_proxy_url = source.egress_proxy_url;
             account.egress_proxy_disabled = source.egress_proxy_disabled;
+            account.egress_proxy_client_defaults = source.egress_proxy_client_defaults;
             account.created_at = source.created_at;
             account.last_used = source.last_used;
             Ok(desktop::TargetView {
@@ -76,7 +77,9 @@ pub async fn status(raw: &str, measure: bool) -> Result<runtime::RuntimeStatus, 
     } else {
         runtime::status(&id).await?
     };
-    Ok(desktop_status(status, desktop::route_target(&id).is_some()))
+    let desktop_only = desktop::route_target(&id)
+        .is_some_and(super::codex_instance::is_api_service_bind_account_id);
+    Ok(desktop_status(status, desktop_only))
 }
 
 pub async fn save(
@@ -102,7 +105,7 @@ pub async fn account_totals() -> Result<(Vec<String>, Vec<String>, Vec<String>),
             special.push(account.id);
             continue;
         }
-        if !super::codex_account_proxy::eligible(&account) {
+        if !super::codex_account_proxy::eligible(&account) || account.egress_proxy_client_defaults {
             continue;
         }
         if account.egress_proxy_disabled {
@@ -121,6 +124,7 @@ pub async fn account_totals() -> Result<(Vec<String>, Vec<String>, Vec<String>),
         match modes.get(&id).copied().unwrap_or_default() {
             desktop::Mode::Direct => disabled.push(id.clone()),
             desktop::Mode::Independent | desktop::Mode::BoundOauth => independent.push(id.clone()),
+            desktop::Mode::ClientDefaults => continue,
             desktop::Mode::Inherit => (),
         }
         eligible.push(id);

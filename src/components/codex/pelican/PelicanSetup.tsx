@@ -10,8 +10,10 @@ import { CODEX_PELICAN_MAX_CONCURRENCY } from '../../../types/codexPelican';
 import { SingleSelectDropdown } from '../../SingleSelectDropdown';
 import { ModalErrorMessage, useModalErrorState } from '../../ModalErrorMessage';
 import { pelicanError } from './pelicanUtils';
-import { defaultPelicanConcurrency, parsePelicanConcurrency } from './pelicanSetupModel';
+import { defaultPelicanConcurrency, parsePelicanConcurrency, pelicanAccountContext } from './pelicanSetupModel';
 import { PelicanAccountSummary } from './PelicanAccountSummary';
+import { PELICAN_BENCHMARKS, PELICAN_BENCHMARK_IDS, pelicanBenchmark, pelicanBenchmarkLabel, type PelicanBenchmark } from './pelicanBenchmarks';
+import { PelicanReference } from './PelicanReference';
 
 export function PelicanSetup({ mask }: { mask: (value: string) => string }) {
   const { t } = useTranslation();
@@ -39,7 +41,13 @@ export function PelicanSetup({ mask }: { mask: (value: string) => string }) {
   const formRef = useRef<HTMLFormElement>(null);
   const error = useModalErrorState();
   const eligible = useMemo(() => accounts.filter((account) => !isCodexApiKeyAccount(account) && !isCodexWebSessionAccount(account)), [accounts]);
-  const filtered = useMemo(() => eligible.filter((account) => `${account.email} ${account.tags?.join(' ')}`.toLowerCase().includes(search.toLowerCase())), [eligible, search]);
+  const choices = useMemo(() => eligible.map((account) => ({
+    account,
+    context: pelicanAccountContext(account, account.id, account.email),
+  })), [eligible]);
+  const query = search.trim().toLowerCase();
+  const filtered = choices.filter(({ account, context }) => [account.email, ...context, ...(account.tags ?? [])]
+    .join(' ').toLowerCase().includes(query));
   const selectedIds = eligible.filter((account) => selected.has(account.id)).map((account) => account.id);
 
   useEffect(() => {
@@ -80,12 +88,25 @@ export function PelicanSetup({ mask }: { mask: (value: string) => string }) {
     finally { setBusy(false); }
   };
 
+  const currentBenchmark = pelicanBenchmark(prompt);
+  const benchmarkOptions = PELICAN_BENCHMARK_IDS.map((value) => ({ value, label: pelicanBenchmarkLabel(value, t) }));
+  if (!PELICAN_BENCHMARK_IDS.includes(currentBenchmark)) {
+    benchmarkOptions.splice(benchmarkOptions.length - 1, 0, { value: currentBenchmark, label: `${pelicanBenchmarkLabel(currentBenchmark, t)} · ${t('pelican.legacyCase')}` });
+  }
+
   return <form className="pelican-setup" ref={formRef} onSubmit={(event) => { event.preventDefault(); void submit(); }}>
     <p className="pelican-muted">{t(providerMode ? 'pelican.providerDescription' : 'pelican.description')}</p>
+    <p className="pelican-muted">{t('pelican.scoringHint')}</p>
+    <label>{t('pelican.benchmark')}
+      <SingleSelectDropdown value={currentBenchmark} ariaLabel={t('pelican.benchmark')} disabled={busy}
+        options={benchmarkOptions}
+        onChange={(value) => { setPrompt(PELICAN_BENCHMARKS[value as PelicanBenchmark]); fieldChanged(); }} />
+    </label>
     <label>{t('pelican.prompt')}
-      <textarea data-field="prompt" value={prompt} rows={4} maxLength={10000} disabled={busy} aria-invalid={fieldError === 'prompt'} onChange={(event) => { setPrompt(event.target.value); fieldChanged(); }} />
+      <textarea data-field="prompt" value={prompt} rows={4} maxLength={100000} disabled={busy} aria-invalid={fieldError === 'prompt'} onChange={(event) => { setPrompt(event.target.value); fieldChanged(); }} />
     </label>
     {fieldError === 'prompt' && <span className="pelican-field-error" role="alert">{t('pelican.required')}</span>}
+    <PelicanReference prompt={prompt} />
     <div className="pelican-fields">
       {!providerMode && <label>{t('pelican.model')}
         <input data-field="model" value={model} maxLength={128} disabled={busy} aria-invalid={fieldError === 'model'} onChange={(event) => { setModel(event.target.value); fieldChanged(); }} />
@@ -95,7 +116,7 @@ export function PelicanSetup({ mask }: { mask: (value: string) => string }) {
           onChange={(id) => { const preset = presets.find((entry) => entry.id === id); if (preset) { setModel(preset.model); setEffort(preset.default_reasoning_effort); fieldChanged(); } }} />}
       </label>}
       <label>{t('pelican.effort')}<SingleSelectDropdown value={effort} ariaLabel={t('pelican.effort')} disabled={busy}
-        options={['low', 'medium', 'high', 'xhigh', 'max'].map((value) => ({ value, label: t(`codex.wakeup.reasoningEfforts.${value}`) }))} onChange={(value) => { setEffort(value); fieldChanged(); }} /></label>
+        options={['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map((value) => ({ value, label: t(`codex.wakeup.reasoningEfforts.${value}`) }))} onChange={(value) => { setEffort(value); fieldChanged(); }} /></label>
       <label>{t('pelican.concurrency')}
         <input data-field="concurrency" type="text" inputMode="numeric" value={concurrency} maxLength={8}
           placeholder={`1–${CODEX_PELICAN_MAX_CONCURRENCY}`} disabled={busy} aria-invalid={fieldError === 'concurrency'}
@@ -108,16 +129,17 @@ export function PelicanSetup({ mask }: { mask: (value: string) => string }) {
     {providerMode ? <PelicanProviderSetup busy={busy} invalid={fieldError === 'providers'} mask={mask} onValidChange={setProvidersValid} onChange={fieldChanged} /> : <>
     <div className="pelican-section-heading"><strong>{t('pelican.accounts')} ({selectedIds.length}/{eligible.length})</strong>
       <button type="button" className="btn btn-secondary" disabled={busy || !filtered.length} onClick={() => {
-        const allSelected = filtered.every((account) => selected.has(account.id));
-        setSelected((previous) => { const next = new Set(previous); filtered.forEach((account) => allSelected ? next.delete(account.id) : next.add(account.id)); return next; }); fieldChanged();
+        const allSelected = filtered.every(({ account }) => selected.has(account.id));
+        setSelected((previous) => { const next = new Set(previous); filtered.forEach(({ account }) => allSelected ? next.delete(account.id) : next.add(account.id)); return next; }); fieldChanged();
       }}>{t('common.selectAll')}</button>
     </div>
     <input type="search" value={search} placeholder={t('pelican.search')} aria-label={t('pelican.search')} onChange={(event) => setSearch(event.target.value)} />
     <div className="pelican-account-list" data-field="accounts" tabIndex={-1} aria-invalid={fieldError === 'accounts'}>
       {!eligible.length && <p>{t('pelican.emptyAccounts')}</p>}
-      {filtered.map((account) => <label className="pelican-account-choice" key={account.id}>
+      {filtered.map(({ account, context }) => <label className="pelican-account-choice" key={account.id}>
         <input type="checkbox" checked={selected.has(account.id)} disabled={busy} onChange={() => { setSelected((previous) => { const next = new Set(previous); if (next.has(account.id)) next.delete(account.id); else next.add(account.id); return next; }); fieldChanged(); }} />
         <span className="pelican-account-identity"><span>{mask(account.email || account.id)}</span>
+          {context.length > 0 && <small className="pelican-account-context">{context.map(mask).join(' · ')}</small>}
           {account.tags?.length ? <small className="pelican-account-tags">{account.tags.join(' · ')}</small> : null}
         </span>
         <PelicanAccountSummary account={account} />

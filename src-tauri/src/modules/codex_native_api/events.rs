@@ -3,6 +3,8 @@ use axum::body::Bytes;
 use serde_json::Value;
 
 use super::contract::ServiceError;
+#[path = "sse_tail.rs"]
+mod tail;
 
 #[derive(Debug)]
 pub(super) struct SseFrame {
@@ -17,8 +19,11 @@ pub(super) struct SseDecoder {
     pending: Vec<u8>,
     limit: usize,
     scan_from: usize,
+    data_lines: IndependentDataLines,
+    tail: tail::Tail,
     output: Option<super::output_items::OutputCollector>,
     terminal: bool,
+    raw_json_tail: bool,
     pub done: bool,
 }
 
@@ -28,8 +33,11 @@ impl SseDecoder {
             pending: Vec::new(),
             limit,
             scan_from: 0,
-            output: Some(super::output_items::OutputCollector::new(limit)),
+            data_lines: IndependentDataLines::default(),
+            tail: tail::Tail::default(),
+            output: Some(super::output_items::OutputCollector::new()),
             terminal: false,
+            raw_json_tail: false,
             done: false,
         }
     }
@@ -80,7 +88,9 @@ impl SseDecoder {
                 bytes,
             });
             self.pending.clear();
+            self.tail = tail::Tail::default();
             self.scan_from = 0;
+            self.data_lines = IndependentDataLines::default();
             self.terminal = true;
         }
         Ok(frames)
@@ -93,17 +103,46 @@ impl SseDecoder {
         mut bytes: &[u8],
         frames: &mut Vec<SseFrame>,
     ) -> Result<(), ServiceError> {
+        // A peer can omit both an SSE separator and the next data prefix.
+        // This is accepted only immediately after a complete event object.
+        if self.raw_json_tail && self.pending.iter().all(u8::is_ascii_whitespace)
+            && trim_ascii(bytes).starts_with(b"{") {
+            self.pending.splice(..0, b"data: ".iter().copied());
+            self.tail = tail::Tail::default();
+            self.raw_json_tail = false;
+        } else if !bytes.iter().all(u8::is_ascii_whitespace) {
+            self.raw_json_tail = false;
+        }
         if !self.pending.is_empty() && starts_field(bytes) {
             let fields = fields(&self.pending);
-            if fields.event.is_none() && fields.valid_data() && starts_data(bytes) {
+            // Preserve the old missing-field-newline compatibility for two
+            // complete data-only chunks. Actual newline-delimited data uses
+            // the incremental scanner below, independent of TCP boundaries.
+            if !self.pending.contains(&b'\n')
+                && fields.event.is_none()
+                && self.pending.len() <= self.limit
+                && bytes.len() <= self.limit
+                && data_object(&self.pending)
+                && !bytes.contains(&b'\n')
+                && data_object(bytes)
+            {
                 let pending = std::mem::take(&mut self.pending);
-                frames.push(self.decode_frame(&pending, b"\n\n")?);
+                self.tail = tail::Tail::default();
+                self.append_frames(&pending, b"\n\n", &mut *frames)?;
                 self.scan_from = 0;
+                self.data_lines = IndependentDataLines::default();
             } else if !self.pending.ends_with(b"\n")
                 && !self.pending.ends_with(b"\r")
                 && !bytes.starts_with(b"\n")
                 && !bytes.starts_with(b"\r")
-                && (fields.data.is_empty() || fields.valid_data())
+                && (self
+                    .pending
+                    .rsplit(|byte| *byte == b'\n')
+                    .next()
+                    .is_some_and(data_object)
+                    || (fields.data.is_empty()
+                        && complete_event_field(&self.pending)
+                        && trim_ascii(bytes).starts_with(b"data:")))
             {
                 self.pending.push(b'\n');
             }
@@ -112,7 +151,7 @@ impl SseDecoder {
             // A chunk may contain many small events. Bound the pending frame,
             // rather than reject a large transport chunk containing valid frames.
             let remaining = self
-                .limit
+                .pending_limit()
                 .saturating_add(4)
                 .saturating_sub(self.pending.len());
             if remaining == 0 {
@@ -122,35 +161,61 @@ impl SseDecoder {
             self.pending.extend_from_slice(&bytes[..count]);
             bytes = &bytes[count..];
             let mut consumed = 0;
-            while let Some((offset, separator)) = frame_end(&self.pending[self.scan_from..]) {
-                let end = self.scan_from + offset;
-                if end.saturating_sub(consumed) > self.limit {
-                    return Err(event_too_large());
-                }
+            loop {
+                let standard = frame_end(&self.pending[self.scan_from..])
+                    .map(|(offset, separator)| (self.scan_from + offset, separator, false));
+                let separate = self
+                    .data_lines
+                    .boundary(&self.pending[consumed..], false)
+                    .map(|(offset, separator)| (consumed + offset, separator, true));
+                let Some((end, separator, repaired)) = [standard, separate]
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|(end, _, _)| *end)
+                else {
+                    break;
+                };
+                self.check_line_size(&self.pending[consumed..end])?;
                 let raw = self.pending[consumed..end].to_vec();
-                let delimiter = self.pending[end..end + separator].to_vec();
-                frames.push(self.decode_frame(&raw, &delimiter)?);
+                let delimiter = if repaired {
+                    b"\n\n".to_vec()
+                } else {
+                    self.pending[end..end + separator].to_vec()
+                };
+                self.append_frames(&raw, &delimiter, &mut *frames)?;
                 consumed = end + separator;
+                self.data_lines = IndependentDataLines::default();
                 self.scan_from = consumed;
                 if self.terminal || self.done {
                     break;
                 }
             }
             self.pending.drain(..consumed);
+            if consumed != 0 {
+                self.tail = tail::Tail::default();
+            }
             self.scan_from = self.pending.len().saturating_sub(3);
             if self.terminal || self.done {
                 self.pending.clear();
+                self.tail = tail::Tail::default();
+                self.data_lines = IndependentDataLines::default();
+                self.scan_from = 0;
                 break;
             }
-            if self.pending.len() > self.limit {
+            if self.pending.len() > self.pending_limit() {
                 return Err(event_too_large());
             }
         }
-        let fields = fields(&self.pending);
-        if !self.pending.is_empty() && fields.event.is_some() && fields.valid_data() {
-            let pending = std::mem::take(&mut self.pending);
-            frames.push(self.decode_frame(&pending, b"\n\n")?);
-            self.scan_from = 0;
+        if self.tail.complete(&self.pending) {
+            let fields = fields(&self.pending);
+            if fields.event.is_some() && fields.valid_data() {
+                let pending = std::mem::take(&mut self.pending);
+                self.tail = tail::Tail::default();
+                self.append_frames(&pending, b"\n\n", &mut *frames)?;
+                self.scan_from = 0;
+                self.data_lines = IndependentDataLines::default();
+                self.raw_json_tail = true;
+            }
         }
         Ok(())
     }
@@ -158,7 +223,25 @@ impl SseDecoder {
     pub(super) fn finish_frames(&mut self) -> Result<Vec<SseFrame>, ServiceError> {
         if self.terminal || self.done || !self.has_partial_event() {
             self.pending.clear();
+            self.tail = tail::Tail::default();
+            self.data_lines = IndependentDataLines::default();
+            self.scan_from = 0;
             return Ok(Vec::new());
+        }
+        let mut frames = Vec::new();
+        while let Some((end, separator)) = self.data_lines.boundary(&self.pending, true) {
+            self.check_line_size(&self.pending[..end])?;
+            let raw = self.pending[..end].to_vec();
+            self.append_frames(&raw, b"\n\n", &mut frames)?;
+            self.pending.drain(..end + separator);
+            self.tail = tail::Tail::default();
+            self.data_lines = IndependentDataLines::default();
+            self.scan_from = 0;
+            if self.terminal || self.done {
+                self.pending.clear();
+                self.tail = tail::Tail::default();
+                return Ok(frames);
+            }
         }
         let fields = fields(&self.pending);
         if !fields.data.is_empty() && !fields.valid_data() {
@@ -169,12 +252,71 @@ impl SseDecoder {
             ));
         }
         let pending = std::mem::take(&mut self.pending);
+        self.tail = tail::Tail::default();
         self.scan_from = 0;
-        Ok(vec![self.decode_frame(&pending, b"\n\n")?])
+        self.data_lines = IndependentDataLines::default();
+        self.append_frames(&pending, b"\n\n", &mut frames)?;
+        Ok(frames)
+    }
+
+    fn pending_limit(&self) -> usize {
+        // Confirming independent lines needs at most one following bounded
+        // frame, not an unbounded aggregate or a larger individual event.
+        let prefix = self
+            .data_lines
+            .first
+            .filter(|(end, _)| *end <= self.limit)
+            .map_or(0, |(end, separator)| end.saturating_add(separator));
+        // Go's Scanner limits the data line; a preceding event field does not
+        // consume that line's budget. Retain a finite pending buffer as well.
+        let mut remaining = self.pending.as_slice();
+        let mut metadata = 0;
+        while !remaining.starts_with(b"data:") {
+            let Some(end) = remaining.iter().position(|byte| *byte == b'\n') else {
+                metadata = 0;
+                break;
+            };
+            metadata += end + 1;
+            remaining = &remaining[end + 1..];
+        }
+        let metadata = if metadata < self.pending.len() { metadata } else { 0 };
+        self.limit.saturating_add(prefix).saturating_add(metadata)
+    }
+
+    fn check_line_size(&self, bytes: &[u8]) -> Result<(), ServiceError> {
+        if bytes.split(|byte| *byte == b'\n').any(|line| line.len() >= self.limit) {
+            return Err(event_too_large());
+        }
+        Ok(())
     }
 
     pub(super) fn has_partial_event(&self) -> bool {
         self.pending.iter().any(|byte| !byte.is_ascii_whitespace())
+    }
+
+    fn append_frames(&mut self, raw: &[u8], separator: &[u8], frames: &mut Vec<SseFrame>) -> Result<(), ServiceError> {
+        match self.decode_frame(raw, separator) {
+            Ok(frame) => { frames.push(frame); Ok(()) },
+            Err(error) => {
+                let fields = fields(raw);
+                let Some(parts) = super::event_documents::split(&fields.data) else { return Err(error); };
+                for (index, part) in parts.into_iter().enumerate() {
+                    if self.terminal || self.done { break; }
+                    let mut frame = Vec::new();
+                    // Preserve comments and IDs on the first recovered event.
+                    if index == 0 {
+                        for line in raw.split(|b| *b == b'\n') {
+                            if !line.starts_with(b"data:") && !line.starts_with(b"event:") && !line.is_empty() {
+                                frame.extend_from_slice(line); frame.push(b'\n');
+                            }
+                        }
+                    }
+                    frame.extend_from_slice(b"data: "); frame.extend_from_slice(part);
+                    frames.push(self.decode_frame(&frame, b"\n\n")?);
+                }
+                Ok(())
+            }
+        }
     }
 
     fn decode_frame(&mut self, raw: &[u8], separator: &[u8]) -> Result<SseFrame, ServiceError> {
@@ -206,7 +348,9 @@ impl SseDecoder {
         })?;
         let mut changed = false;
         let mut preserve_failure_wire = false;
-        let terminal = response_terminal_kind(&value);
+        let terminal = terminal_kind_for_event(&value, fields.event.as_deref());
+        let declared_metadata = terminal.is_none()
+            && super::upstream_errors::has_error_payload(&value, None);
         let flat_error = super::upstream_errors::flat_error_details(&value);
         if let Some(object) = value.as_object_mut() {
             let kind = object
@@ -234,11 +378,15 @@ impl SseDecoder {
                     // than the SSE event kind. Preserve it before normalization.
                     if declared_failure && !kind.is_empty() && !failure_kind(&kind) {
                         preserve_failure_wire = true;
-                        let nested = object.get("error").is_some_and(|error| !error.is_null())
+                        let nested = object.get("error").is_some_and(super::upstream_errors::error_value)
                             || object
                                 .get("response")
                                 .and_then(|response| response.get("error"))
-                                .is_some_and(|error| !error.is_null());
+                                .is_some_and(super::upstream_errors::error_value)
+                            || object
+                                .get("body")
+                                .and_then(|body| body.get("error"))
+                                .is_some_and(super::upstream_errors::error_value);
                         if nested {
                             object
                                 .insert("original_error_type".into(), Value::String(kind.clone()));
@@ -249,13 +397,15 @@ impl SseDecoder {
                     object.insert("type".into(), Value::String(failure));
                     changed = true;
                 }
-            } else if kind.is_empty() {
+            } else if kind.is_empty() || declared_metadata {
                 if let Some(event) = fields.event.as_ref().filter(|event| !event.is_empty()) {
                     object.insert("type".into(), Value::String(event.clone()));
                     changed = true;
                 }
             }
         }
+        let normalized_error = super::upstream_errors::normalize_response_error(&mut value);
+        changed |= normalized_error;
         let identity_restored = self
             .output
             .as_ref()
@@ -290,7 +440,7 @@ impl SseDecoder {
             ));
         }
         self.terminal = response_terminal_kind(&value).is_some();
-        if changed && (!preserve_failure_wire || repaired_output) {
+        if changed && (!preserve_failure_wire || repaired_output || normalized_error) {
             wire.clear();
             for line in raw.split(|byte| *byte == b'\n') {
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -314,9 +464,8 @@ impl SseDecoder {
             wire.extend_from_slice(wire_value.to_string().as_bytes());
             wire.extend_from_slice(b"\n\n");
         }
-        if wire.len() > self.limit.saturating_add(4) {
-            return Err(event_too_large());
-        }
+        // Go bounds upstream lines, not a terminal rebuilt from prior output items.
+        if !repaired_output { self.check_line_size(&wire)?; }
         Ok(SseFrame {
             value: Some(value),
             identity_event: original.filter(|_| repaired_output && !identity_restored),
@@ -332,7 +481,7 @@ struct Fields {
 impl Fields {
     fn valid_data(&self) -> bool {
         !self.data.is_empty()
-            && (self.data == b"[DONE]" || serde_json::from_slice::<Value>(&self.data).is_ok())
+            && (self.data == b"[DONE]" || serde_json::from_slice::<Value>(&self.data).is_ok() || super::event_documents::split(&self.data).is_some())
     }
 }
 fn fields(raw: &[u8]) -> Fields {
@@ -374,21 +523,112 @@ fn starts_field(bytes: &[u8]) -> bool {
         .into_iter()
         .any(|prefix| bytes.starts_with(prefix))
 }
-fn starts_data(bytes: &[u8]) -> bool {
-    trim_ascii(bytes).starts_with(b"data:")
+
+fn complete_event_field(raw: &[u8]) -> bool {
+    raw.rsplit(|byte| *byte == b'\n')
+        .next()
+        .map(trim_ascii)
+        .and_then(|line| line.strip_prefix(b"event:"))
+        .map(trim_ascii)
+        .is_some_and(|kind| {
+            !kind.is_empty()
+                && std::str::from_utf8(kind).is_ok()
+                && !kind.iter().any(|byte| byte.is_ascii_whitespace())
+        })
+}
+
+/// Some Responses peers omit the blank separator between data-only JSON
+/// events. Repair complete object lines or an existing following [DONE]; an incomplete
+/// JSON line still belongs to the ordinary multiline SSE field. Event/id/retry
+/// and comment fields are handled exclusively by standard SSE framing.
+#[derive(Default)]
+struct IndependentDataLines {
+    scan_from: usize,
+    line_start: usize,
+    first: Option<(usize, usize)>,
+    disabled: bool,
+    #[cfg(test)]
+    scanned_bytes: usize,
+    #[cfg(test)]
+    parsed_lines: usize,
+}
+
+fn data_object(line: &[u8]) -> bool {
+    trim_ascii(line)
+        .strip_prefix(b"data:")
+        .and_then(|data| serde_json::from_slice::<Value>(trim_ascii(data)).ok())
+        .is_some_and(|value| value.is_object())
+}
+
+fn data_done(line: &[u8]) -> bool {
+    trim_ascii(line)
+        .strip_prefix(b"data:")
+        .is_some_and(|data| trim_ascii(data) == b"[DONE]")
+}
+
+impl IndependentDataLines {
+    fn boundary(&mut self, raw: &[u8], eof: bool) -> Option<(usize, usize)> {
+        if self.disabled {
+            return None;
+        }
+        while self.scan_from < raw.len() {
+            let offset = raw[self.scan_from..].iter().position(|byte| *byte == b'\n');
+            let scanned = offset.map_or(raw.len() - self.scan_from, |offset| offset + 1);
+            #[cfg(test)]
+            {
+                self.scanned_bytes += scanned;
+            }
+            self.scan_from += scanned;
+            let Some(_) = offset else {
+                break;
+            };
+            let newline = self.scan_from - 1;
+            #[cfg(test)]
+            {
+                self.parsed_lines += 1;
+            }
+            let line = &raw[self.line_start..newline];
+            if !data_object(line) && !(self.first.is_some() && data_done(line)) {
+                self.disabled = true;
+                return None;
+            }
+            if let Some(first) = self.first {
+                return Some(first);
+            }
+            self.first = Some(if newline > 0 && raw[newline - 1] == b'\r' {
+                (newline - 1, 2)
+            } else {
+                (newline, 1)
+            });
+            self.line_start = self.scan_from;
+        }
+        if eof && self.first.is_some() && self.line_start < raw.len() {
+            #[cfg(test)]
+            {
+                self.parsed_lines += 1;
+            }
+            if data_object(&raw[self.line_start..]) || data_done(&raw[self.line_start..]) {
+                return self.first;
+            }
+            self.disabled = true;
+        }
+        None
+    }
 }
 /// Shared terminal classification for SSE, WebSocket and identity observation.
 /// A failure status is authoritative even when an upstream uses a generic or
 /// stale event type. A created event is never a successful checkpoint.
 pub(super) fn response_terminal_kind(event: &Value) -> Option<&'static str> {
+    terminal_kind_for_event(event, None)
+}
+
+fn terminal_kind_for_event(event: &Value, declared_event: Option<&str>) -> Option<&'static str> {
     let kind = event
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let response = event.get("response").unwrap_or(event);
-    if event.get("error").is_some_and(|error| !error.is_null())
-        || response.get("error").is_some_and(|error| !error.is_null())
-    {
+    if super::upstream_errors::has_error_payload(event, declared_event) {
         return Some("error");
     }
     match response.get("status").and_then(Value::as_str) {
@@ -421,7 +661,7 @@ fn failure_kind(kind: &str) -> bool {
             | "error"
     )
 }
-fn completed_response(event: &Value) -> bool {
+pub(super) fn completed_response(event: &Value) -> bool {
     let response = event.get("response").unwrap_or(event);
     response.get("status").and_then(Value::as_str) == Some("completed")
         && response
@@ -430,6 +670,36 @@ fn completed_response(event: &Value) -> bool {
             .is_some_and(|id| !id.trim().is_empty())
         && !event.get("error").is_some_and(|error| !error.is_null())
         && !response.get("error").is_some_and(|error| !error.is_null())
+}
+
+/// Upstreams occasionally terminate a normally streaming response with a
+/// `response.incomplete` event that explains itself neither semantically
+/// (`incomplete_details` missing/null, or its reason null/"unknown") nor in
+/// usage (`usage` missing or zero). Codex clients parse that terminal as a
+/// non-retryable turn error (`Incomplete response returned, reason: unknown`)
+/// and abort the turn instead of running their built-in stream reconnect.
+pub(super) fn silent_incomplete_termination(event: &Value) -> bool {
+    if response_terminal_kind(event) != Some("response.incomplete") {
+        return false;
+    }
+    let response = event.get("response").unwrap_or(event);
+    let reason = response
+        .pointer("/incomplete_details/reason")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let explained = reason.is_some_and(|reason| {
+        !reason.is_empty() && !reason.eq_ignore_ascii_case("unknown")
+    });
+    if explained {
+        return false;
+    }
+    response
+        .get("usage")
+        .filter(|usage| !usage.is_null())
+        .map_or(true, |usage| {
+            usage.pointer("/input_tokens").and_then(Value::as_u64).unwrap_or(0) == 0
+                && usage.pointer("/output_tokens").and_then(Value::as_u64).unwrap_or(0) == 0
+        })
 }
 
 fn event_too_large() -> ServiceError {
@@ -461,6 +731,7 @@ pub(super) struct ResponseObservation {
     pub error_message: Option<String>,
     pub credential_scope: bool,
     pub request_scoped: bool,
+    pub transient_rate_limit: bool,
     pub retry_after: Option<std::time::Duration>,
     pub http_status: Option<u16>,
     pub service_tier: Option<String>,
@@ -477,12 +748,6 @@ impl ResponseObservation {
         {
             self.usage = Some(usage.clone());
         }
-        if let Some(tier) = event
-            .pointer("/response/service_tier")
-            .and_then(Value::as_str)
-        {
-            self.service_tier = Some(tier.to_string());
-        }
         if let Some(value) = retry_after_event(event) {
             self.retry_after = Some(self.retry_after.map_or(value, |current| current.max(value)));
         }
@@ -490,6 +755,7 @@ impl ResponseObservation {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        self.transient_rate_limit |= super::transient_rate_limit::applies(event);
         let (message, credential_scope) = super::diagnostics::upstream_error_metadata(event);
         if message.is_some() {
             self.error_message = message;
@@ -511,7 +777,7 @@ impl ResponseObservation {
                 | "invalid_grant"
                 | "reauthorization_required" => Some(401),
                 "account_deactivated" | "account_suspended" => Some(403),
-                _ => self.http_status,
+                _ => super::chatgpt_plan_wire::error_status(code).or(self.http_status),
             };
         }
         if let Some((status, _)) = super::bootstrap::rejection(event) {
@@ -543,7 +809,14 @@ impl ResponseObservation {
             self.succeeded = terminal
                 .is_some_and(|kind| matches!(kind, "response.completed" | "response.done"))
                 && completed_response(event);
-            self.response = Some(event.get("response").unwrap_or(event).clone());
+            let response = event.get("response").unwrap_or(event);
+            // Created and in-progress events can echo a provisional tier.
+            self.service_tier = response
+                .get("service_tier")
+                .and_then(Value::as_str)
+                .filter(|tier| !tier.trim().is_empty())
+                .map(str::to_owned);
+            self.response = Some(response.clone());
             if !self.succeeded {
                 self.error = Some(
                     if model_unavailable {
@@ -785,20 +1058,23 @@ pub(super) fn retry_after_event(event: &Value) -> Option<std::time::Duration> {
     let mut retain = |next: std::time::Duration| {
         delay = Some(delay.map_or(next, |current| current.max(next)));
     };
+    let body = super::upstream_errors::can_infer_wrapped_error(event, None)
+        .then(|| event.get("body")).flatten();
     for headers in [
         event.get("headers"),
         event.pointer("/error/headers"),
         event.pointer("/response/error/headers"),
-        event.pointer("/body/error/headers"),
-        event.pointer("/body/headers"),
+        body.and_then(|body| body.pointer("/error/headers")),
+        body.and_then(|body| body.get("headers")),
     ] {
         if let Some(headers) = headers.and_then(Value::as_object) {
             for (name, value) in headers {
                 if name.eq_ignore_ascii_case("retry-after") {
-                    if let Some(next) = value.as_str().and_then(parse_retry_after) {
-                        retain(next);
-                    } else if let Some(seconds) = value.as_u64() {
-                        retain(std::time::Duration::from_secs(seconds));
+                    let values = value.as_array().map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
+                    for value in values {
+                        if let Some(next) = value.as_str().and_then(parse_retry_after).or_else(|| seconds(value)) {
+                            retain(next);
+                        }
                     }
                 }
             }
@@ -810,8 +1086,8 @@ pub(super) fn retry_after_event(event: &Value) -> Option<std::time::Duration> {
         event.get("error"),
         event.get("response"),
         event.pointer("/response/error"),
-        event.get("body"),
-        event.pointer("/body/error"),
+        body,
+        body.and_then(|body| body.get("error")),
     ] {
         let Some(error) = error else {
             continue;

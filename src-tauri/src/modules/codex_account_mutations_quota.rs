@@ -471,7 +471,12 @@ async fn update_api_key_bound_oauth_account_with_bound(
             &account,
             &bound_oauth_account,
         )?;
-        activate_provider_gateway_after_switch_if_needed(&codex_home, &account).await?;
+        activate_provider_gateway_after_switch_if_needed(
+            &codex_home,
+            &account,
+            Some(&bound_oauth_account),
+        )
+        .await?;
     }
 
     Ok(account)
@@ -493,6 +498,7 @@ pub fn update_api_key_credentials(
     api_vision_routing_model: Option<String>,
     account_name: Option<String>,
     api_model_context_windows: Option<HashMap<String, i64>>,
+    api_auth_scheme: Option<String>,
 ) -> Result<CodexAccount, String> {
     // Serialize overlapping old/new IDs without holding the global account lock
     // through profile or gateway reference migration. Different accounts remain parallel.
@@ -507,6 +513,7 @@ pub fn update_api_key_credentials(
     let mut account =
         load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
 
+    reject_chatgpt_plan_client_injection(&account)?;
     if !account.is_api_key_auth() {
         return Err("仅 API Key 账号支持编辑凭据".to_string());
     }
@@ -545,6 +552,7 @@ pub fn update_api_key_credentials(
         api_model_vision_support,
         api_vision_routing_model,
         api_model_context_windows,
+        api_auth_scheme.clone(),
     );
     if let Some(account_name) = normalize_optional_value(account_name) {
         account.account_name = Some(account_name);
@@ -591,6 +599,7 @@ pub fn sync_api_key_provider_accounts(
     api_model_vision_support: std::collections::HashMap<String, bool>,
     api_vision_routing_model: Option<String>,
     api_model_context_windows: Option<std::collections::HashMap<String, i64>>,
+    api_auth_scheme: Option<String>,
 ) -> Result<usize, String> {
     let provider_config = resolve_api_provider_config(
         api_base_url.as_deref(),
@@ -627,6 +636,7 @@ pub fn sync_api_key_provider_accounts(
             api_model_vision_support.clone(),
             api_vision_routing_model.clone(),
             api_model_context_windows.clone(),
+            api_auth_scheme.clone(),
         );
         save_account(&account)?;
         updated_accounts.push(account);
@@ -671,9 +681,20 @@ pub fn update_account_egress_proxy(
     }
     if disabled && egress_proxy_url.is_some() { return Err("PROXY_INVALID_URL".into()); }
     account.egress_proxy_disabled = disabled;
+    account.egress_proxy_client_defaults = false;
     let normalized = normalize_optional_value(egress_proxy_url);
     account.egress_proxy_url = normalized.as_deref()
         .map(crate::modules::codex_proxy_runtime::normalize_binding).transpose()?;
+    save_account(&account)?;
+    Ok(account)
+}
+
+pub fn update_account_client_proxy_defaults(account_id: &str) -> Result<CodexAccount, String> {
+    let mut account = load_account(account_id).ok_or("PROXY_ACCOUNT_NOT_FOUND")?;
+    if !crate::modules::codex_account_proxy::eligible(&account) { return Err("PROXY_ACCOUNT_UNSUPPORTED".into()); }
+    account.egress_proxy_url = None;
+    account.egress_proxy_disabled = false;
+    account.egress_proxy_client_defaults = true;
     save_account(&account)?;
     Ok(account)
 }
@@ -995,7 +1016,18 @@ fn pick_quota_alert_recommendation(
     pick_best_candidate(candidates)
 }
 
-pub fn pick_auto_switch_target_if_needed() -> Result<Option<CodexAccount>, String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CodexAutoSwitchSelection {
+    pub current_id: String,
+    pub target_id: String,
+}
+
+pub(crate) fn pick_auto_switch_target_if_needed() -> Result<Option<CodexAutoSwitchSelection>, String> {
+    // 平台在「平台布局」中被禁用时不自动切号
+    if !crate::modules::tray_layout::is_platform_enabled("codex") {
+        return Ok(None);
+    }
+
     if CODEX_AUTO_SWITCH_IN_PROGRESS.swap(true, Ordering::SeqCst) {
         logger::log_info("[AutoSwitch][Codex] 自动切号进行中，跳过本次检查");
         return Ok(None);
@@ -1073,7 +1105,10 @@ pub fn pick_auto_switch_target_if_needed() -> Result<Option<CodexAccount>, Strin
             return Ok(None);
         }
 
-        Ok(pick_best_candidate(candidates))
+        Ok(pick_best_candidate(candidates).map(|target| CodexAutoSwitchSelection {
+            current_id,
+            target_id: target.id,
+        }))
     })();
 
     CODEX_AUTO_SWITCH_IN_PROGRESS.store(false, Ordering::SeqCst);

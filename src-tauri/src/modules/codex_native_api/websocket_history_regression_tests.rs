@@ -15,12 +15,21 @@ fn prepared_history() -> Prepared {
         .rewrite(&context, "a", "owner", &mut headers, &mut body)
         .unwrap();
     Prepared {
+        reasoning_ceiling_proof: None,
+        preflight_attempts: Vec::new(),
         execution: crate::modules::codex_native_api::execution::Execution::from_deadline(
             Default::default(),
             tokio::time::Instant::now() + std::time::Duration::from_secs(60),
         ),
         route: Route {
+            continuity_account_id: None,
             installation_profile: None,
+            official_authorization_revision: None,
+            official_registration_id: None,
+            official_fallback_registration_id: None,
+            official_fallback_authorization_revision: None,
+            authorization_scope_fingerprint: None,
+                official_fallback_failure: None,
             transport_identity: None,
             account_id: "a".into(),
             owner_id: "owner".into(),
@@ -31,6 +40,7 @@ fn prepared_history() -> Prepared {
             proxy_url: None,
             proxy_route: None,
             chatgpt: false,
+            chatgpt_plan: false,
             wire_api: WireApi::Responses,
             compact_endpoint: None,
             websocket_endpoint: None,
@@ -57,6 +67,8 @@ fn prepared_history() -> Prepared {
             image_input: false,
             excluded_account_ids: Vec::new(),
             requires_permit: true,
+            required_capabilities: Vec::new(),
+            capability_fallback_from: None,
             auxiliary: Some("responses.websocket".into()),
         },
         source_body,
@@ -64,11 +76,53 @@ fn prepared_history() -> Prepared {
         image_route_request: None,
         compact: false,
         grok_context: None,
+        plan_tools_context: None,
+        multi_agent_policy: Default::default(),
+        multi_agent_context: Default::default(),
         raw_chat: None,
         rebuild_plan: None,
         rebuild_applied: false,
         bridge_body: None,
+        capability_fallback_enabled: false,
+        capability_fallback: None,
+        transport_pinned: false,
+        continuation_recovered: false,
     }
+}
+
+#[test]
+fn bounded_append_requires_a_complete_live_parent_and_exact_owner() {
+    let mut prepared = prepared_history();
+    prepared.source_body["input"] = json!([]);
+    prepared.source_body["generate"] = json!(false);
+    let mut history = History::default();
+    history.begin(&prepared);
+    history.observe(&prepared, &json!({"type":"response.completed","response":{
+        "id":"empty-prewarm","status":"completed","output":[]}}));
+    let body = json!({"previous_response_id":"empty-prewarm","input":[{"role":"user","content":"new history"}]});
+    assert!(history.can_seed_append(&prepared, Some("empty-prewarm"), &body));
+    assert!(!history.can_seed_append(&prepared, None, &body));
+    assert!(!history.can_seed_append(&prepared, Some("another"), &body));
+    assert!(!history.can_seed_append(&prepared, Some("empty-prewarm"), &json!({"input":[]})));
+    for mutate in [
+        (|p: &mut Prepared| p.route.account_id = "other".into()) as fn(&mut Prepared),
+        |p: &mut Prepared| p.route.owner_id = "other".into(),
+        |p: &mut Prepared| p.caller.id = "other".into(),
+        |p: &mut Prepared| { p.headers.insert("thread-id", "other".parse().unwrap()); },
+        |p: &mut Prepared| { p.headers.insert("session-id", "other".parse().unwrap()); },
+        |p: &mut Prepared| p.continuation_recovered = true,
+        |p: &mut Prepared| p.rebuild_applied = true,
+        |p: &mut Prepared| p.compact = true,
+    ] {
+        let mut changed = prepared.clone();
+        mutate(&mut changed);
+        assert!(!history.can_seed_append(&changed, Some("empty-prewarm"), &body));
+    }
+    history.checkpoint.as_mut().unwrap().complete_for_rebuild = false;
+    assert!(!history.can_seed_append(&prepared, Some("empty-prewarm"), &body));
+    history.checkpoint.as_mut().unwrap().complete_for_rebuild = true;
+    history.checkpoint.as_mut().unwrap().connection_local = true;
+    assert!(!history.can_seed_append(&prepared, Some("empty-prewarm"), &body));
 }
 
 #[test]
@@ -77,7 +131,7 @@ fn mapped_thread_change_clears_private_tool_arguments_and_checkpoints() {
     let mut history = History::default();
     history.begin(&prepared);
     let call = json!({"type":"function_call","call_id":"same-call","name":"private-tool","arguments":"private arguments"});
-    history.remember_call(&call);
+    history.remember_call(&call, false);
     history.observe(&prepared, &json!({"type":"response.completed","response":{"id":"response-one","status":"completed","output":[call]}}));
     assert!(history.checkpoint.is_some());
     assert!(!history.calls.is_empty());
@@ -201,6 +255,77 @@ fn completed_socket_history_replays_known_cipher_and_tool_pairs_without_mutating
 }
 
 #[test]
+fn conflicting_tool_history_reaches_upstream_without_cache_repair_or_rebuild_proof() {
+    for kind in ["function_call", "custom_tool_call"] {
+        let mut prepared = prepared_history();
+        let mut history = History::default();
+        history.begin(&prepared);
+        history.remember_call(&json!({"type":"function_call","call_id":"cached","name":"cached_tool","arguments":"{}"}), false);
+        let first = if kind == "function_call" {
+            json!({"type":kind,"call_id":"conflict","name":"tool","arguments":"{}"})
+        } else {
+            json!({"type":kind,"call_id":"conflict","name":"tool","input":"first"})
+        };
+        let mut second = first.clone();
+        if kind == "function_call" {
+            second["arguments"] = json!("{\"different\":true}");
+        } else {
+            second["input"] = json!("second");
+        }
+        let input = json!([
+            {"role":"user","content":"original"},
+            {"type":"function_call_output","call_id":"cached","output":"cached result"},
+            first,
+            {"type":"reasoning","encrypted_content":"preserve-exact-cipher","summary":[]},
+            second
+        ]);
+        prepared.source_body["input"] = input.clone();
+        let original = prepared.source_body.clone();
+        let forwarded = history.replay(&prepared).unwrap();
+        assert_eq!(forwarded["input"], input, "{kind}");
+        assert_eq!(prepared.source_body, original);
+        history.observe(&prepared, &json!({"type":"response.completed","response":{"id":"conflicted","status":"completed","output":[]}}));
+        assert!(!history.checkpoint.as_ref().unwrap().complete_for_rebuild);
+
+        let delta = json!({"model":"m","previous_response_id":"conflicted","input":[{"role":"user","content":"continue"}]});
+        assert!(history.completed_replay(&prepared, &delta).unwrap().is_none());
+        prepared.source_body = delta;
+        history.begin(&prepared);
+        let next = history.replay(&prepared).unwrap();
+        let mut expected = input.as_array().unwrap().clone();
+        expected.push(json!({"role":"user","content":"continue"}));
+        assert_eq!(next["input"], json!(expected));
+        history.observe(&prepared, &json!({"type":"response.completed","response":{"id":"after-conflict","status":"completed","output":[]}}));
+        assert!(!history.checkpoint.as_ref().unwrap().complete_for_rebuild);
+    }
+}
+
+#[test]
+fn current_delta_must_be_complete_before_automatic_socket_replay() {
+    let prepared = prepared_history();
+    let mut history = History::default();
+    history.begin(&prepared);
+    history.observe(&prepared, &json!({"type":"response.completed","response":{"id":"valid-root","status":"completed","output":[]}}));
+    assert!(history.checkpoint.as_ref().unwrap().complete_for_rebuild);
+    for input in [
+        json!([{"type":"function_call_output","call_id":"missing","output":"result"}]),
+        json!([
+            {"type":"function_call","call_id":"same","name":"tool","arguments":"{}"},
+            {"type":"function_call","call_id":"same","name":"other","arguments":"{}"},
+            {"type":"function_call_output","call_id":"same","output":"result"}
+        ]),
+        json!([{"type":"future_history_item","payload":"preserve me"}]),
+    ] {
+        let delta = json!({"model":"m","previous_response_id":"valid-root","input":input});
+        let original = delta.clone();
+        assert!(history.completed_replay(&prepared, &delta).unwrap().is_none());
+        assert_eq!(delta, original);
+    }
+    let valid = json!({"model":"m","previous_response_id":"valid-root","input":[{"role":"user","content":"continue"}]});
+    assert!(history.completed_replay(&prepared, &valid).unwrap().is_some());
+}
+
+#[test]
 fn partial_or_unproven_socket_history_cannot_authorize_cross_account_replay() {
     for mode in ["unknown-root", "missing-output", "conflict", "partial"] {
         let mut prepared = prepared_history();
@@ -284,7 +409,7 @@ fn repaired_completion_keeps_local_history_without_widening_cross_account_replay
         .completed_replay(&prepared, &next)
         .unwrap()
         .is_none());
-    history.remember_call(&json!({"type":"function_call","call_id":"c","name":"tool"}));
+    history.remember_call(&json!({"type":"function_call","call_id":"c","name":"tool"}), false);
     assert_eq!(history.calls["c"], call);
 }
 
@@ -339,7 +464,7 @@ async fn http_sse_bridge_repairs_output_without_granting_cross_account_history_p
         );
         let source: ByteStream = stream::iter(vec![Ok(Bytes::from(wire))]).boxed();
         let mut messages = super::super::transport_bridge::sse_messages(source, 4096);
-        let mut collector = OutputCollector::new(4096);
+        let mut collector = OutputCollector::new();
         let mut repaired_terminal = false;
         while let Some(message) = messages.next().await {
             let tokio_tungstenite::tungstenite::Message::Text(text) = message.unwrap() else {
@@ -418,7 +543,7 @@ fn large_completed_history_and_evicted_tool_arguments_survive_http_fallback() {
         // This cache is auxiliary: evicting its oldest call cannot remove the
         // exact arguments from the current full checkpoint.
         for index in 0..=MAX_CALLS {
-            history.remember_call(&json!({"type":"function_call","call_id":format!("aux-{index}"),"name":"tool","arguments":"{}"}));
+            history.remember_call(&json!({"type":"function_call","call_id":format!("aux-{index}"),"name":"tool","arguments":"{}"}), false);
         }
         assert!(!history.calls.contains_key("large-call"));
         assert!(history.calls.len() <= MAX_CALLS);
@@ -455,7 +580,7 @@ fn large_completed_history_and_evicted_tool_arguments_survive_http_fallback() {
 fn large_current_input_outranks_auxiliary_calls_without_truncating_arguments() {
     let call = oversized_history_call("function_call");
     let mut history = History::default();
-    history.remember_call(&json!({"type":"function_call","call_id":"large-call","name":"wrong-cache","arguments":"{}"}));
+    history.remember_call(&json!({"type":"function_call","call_id":"large-call","name":"wrong-cache","arguments":"{}"}), false);
     let result = json!({"type":"function_call_output","call_id":"large-call","output":"result"});
     let repaired = history
         .repair_tools(&[result.clone(), call.clone()])
@@ -603,4 +728,39 @@ fn large_natural_incomplete_keeps_exact_output_only_as_a_local_anchor() {
         .completed_replay(&prepared, &delta)
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn canonical_member_history_keeps_grant_namespace_when_business_id_is_shared() {
+    let mut prepared = prepared_history();
+    prepared.route.account_id = "original-source".into();
+    prepared.route.continuity_account_id = Some("chatgpt_plan_grant-a".into());
+    let owner = ReplayOwner::from_prepared(&prepared);
+    assert_eq!(owner.account, "chatgpt_plan_grant-a");
+    assert!(owner.matches(&prepared));
+    prepared.route.continuity_account_id = Some("chatgpt_plan_grant-b".into());
+    assert!(!owner.matches(&prepared));
+    prepared.route.continuity_account_id = None;
+    assert!(!owner.matches(&prepared));
+}
+
+#[test]
+fn cached_upstream_calls_drop_output_token_counts_but_client_calls_and_results_keep_them() {
+    let mut history = History::default();
+    let call = json!({"type":"function_call","id":"fc_lookup","call_id":"lookup","name":"lookup","arguments":"{}","internal_chat_message_metadata_passthrough":{"content_token_count":7,"turn_id":"turn"}});
+    let result = json!({"type":"function_call_output","call_id":"lookup","output":"ok","internal_chat_message_metadata_passthrough":{"content_token_count":99}});
+    history.remember_call(&call,true);
+    let repaired = history.repair_tools(&[result.clone()]).unwrap();
+    assert_eq!(repaired.len(),2);
+    assert_eq!(repaired[0]["internal_chat_message_metadata_passthrough"],json!({"turn_id":"turn"}));
+    assert_eq!(repaired[1],result);
+    history.remember_call(&call,false);
+    let client_repaired = history.repair_tools(&[result.clone()]).unwrap();
+    assert_eq!(client_repaired[0],call);
+    assert_eq!(client_repaired[1],result);
+    // An identical upstream item does not change the provenance of client input.
+    history.output.insert(0, call.clone());
+    let explicit_client = history.repair_tools(&[result.clone(), call.clone()]).unwrap();
+    assert_eq!(explicit_client[0], call);
+    assert_eq!(explicit_client[1], result);
 }

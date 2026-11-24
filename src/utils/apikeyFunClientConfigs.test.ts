@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { APIKEY_FUN_FAMILIES, buildCodexConfigToml, resolveDefaultModel } from './apikeyFunClientConfigs';
+import { APIKEY_FUN_FAMILIES, buildCodexConfigToml, resolveApiKeyFunGrokModel, resolveDefaultModel } from './apikeyFunClientConfigs';
 import { APIKEY_FUN_DEFAULT_MODEL_CATALOG } from './apikeyFunLinks';
 
 const family = (id: string) => {
@@ -10,8 +11,11 @@ const family = (id: string) => {
 };
 
 test('codex config derives the auto compact limit as 90% of the context window', () => {
+  const catalog = JSON.parse(readFileSync(new URL('../../resources/codex/codex_client_models.json', import.meta.url), 'utf8'));
+  const codexTemplate = catalog.models.find((model: { slug: string }) => model.slug === family('codex').fallbackModel);
+  assert.ok(codexTemplate, 'Codex family model template');
   for (const [id, contextWindow] of [
-    ['codex', 272000],
+    ['codex', codexTemplate.context_window],
     ['glm', 1000000],
     ['kimi', 1000000],
     ['deepseek', 1000000],
@@ -19,7 +23,7 @@ test('codex config derives the auto compact limit as 90% of the context window',
     const toml = buildCodexConfigToml({
       family: family(id),
       client: 'codex_cli',
-      model: 'gpt-5.6-sol',
+      model: family(id).fallbackModel,
     });
     const expected = Math.floor((contextWindow * 90) / 100);
     assert.ok(toml.includes(`model_context_window = ${contextWindow}`), id);
@@ -50,4 +54,10 @@ test('Grok template prefers 4.7 only when the upstream catalog offers it', () =>
   assert.ok(!preset.preferredModels.includes('grok-4.7-build-fast'));
   assert.ok(buildCodexConfigToml({ family: preset, client: 'codex_cli', model: 'grok-4.6' })
     .includes('model = "grok-4.6"'));
+});
+
+test('Grok account prefill selects a model actually available to the saved key', () => {
+  assert.equal(resolveApiKeyFunGrokModel(['gpt-5', 'grok-4.6', 'grok-4.7']), 'grok-4.7');
+  assert.equal(resolveApiKeyFunGrokModel(['gpt-5', 'relay/Grok-4.6']), 'relay/Grok-4.6');
+  assert.equal(resolveApiKeyFunGrokModel(['gemini-3', 'gpt-5']), undefined);
 });

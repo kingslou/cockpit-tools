@@ -1,7 +1,64 @@
 #[path = "codex_local_access_native_grok.rs"]
 mod native_grok;
+#[path = "codex_local_access_native_zcode.rs"]
+mod native_zcode;
 
 // Native provider selection, credentials and model catalogs. No legacy wire executor.
+
+fn native_is_chatgpt_plan_account(account: &CodexAccount) -> bool {
+    account.api_provider_id.as_deref() == Some("cockpit_chatgpt_plan")
+}
+
+fn native_is_oauth_authorization_account(account: &CodexAccount) -> bool {
+    // SIWC is independently authorized OAuth even though its service-only
+    // reference uses the API-key account shape. Ordinary provider keys stay out.
+    !account.is_api_key_auth() || native_is_chatgpt_plan_account(account)
+}
+
+#[derive(Clone, Default)]
+struct NativeRouteCodexCatalog {
+    defaults: std::sync::OnceLock<Vec<String>>,
+    routable: std::sync::OnceLock<Vec<String>>,
+}
+
+impl NativeRouteCodexCatalog {
+    fn allows_codex_account(&self, model: &str) -> bool {
+        // Third-party models in the client catalog do not prove that a
+        // ChatGPT credential supports them.
+        native_is_reserve_model(model)
+            || self.defaults.get_or_init(default_codex_model_ids).iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(model.trim()))
+            || (is_gpt_or_codex_namespace_model(model) && self.lists(model.trim()))
+    }
+
+    fn lists(&self, model: &str) -> bool {
+        // Routable IDs read the saved wakeup presets. Share this snapshot
+        // across all candidates and policy checks within the request.
+        self.routable.get_or_init(|| {
+            let mut models = api_service_routable_codex_model_ids();
+            models.extend(api_service_supported_codex_model_ids());
+            models
+        }).iter().any(|candidate| candidate.eq_ignore_ascii_case(model))
+    }
+}
+
+fn native_chatgpt_plan_model(
+    catalog: &NativeRouteCodexCatalog,
+    account: &CodexAccount,
+    model: &str,
+) -> Option<String> {
+    if account.api_model_catalog.is_empty() {
+        // Cold catalog is not absent consent. Retain the existing public/key
+        // model ACL and only route locally known Codex models until GET /models
+        // supplies this grant's real catalog; never expose arbitrary models.
+        return catalog.allows_codex_account(model).then(|| model.trim().to_owned());
+    }
+    account
+        .api_model_catalog
+        .iter()
+        .find(|candidate| candidate.trim().eq_ignore_ascii_case(model.trim()))
+        .cloned()
+}
 
 #[derive(Clone)]
 struct NativeModelRoutePlan {
@@ -13,6 +70,7 @@ struct NativeModelRoutePlan {
     automatic: bool,
     gateway: Option<CodexLocalAccessProviderGateway>,
     xai: bool,
+    codex_catalog: NativeRouteCodexCatalog,
 }
 
 fn native_gateway_models(gateway: &CodexLocalAccessProviderGateway) -> Vec<String> {
@@ -36,7 +94,12 @@ fn native_gateway_model(
     if models.iter().any(|candidate| candidate == model) {
         return Ok(model.to_owned());
     }
-    if shells {
+    if shells && !crate::modules::codex_remote_service::is_known(&gateway.base_url, &gateway.api_key) {
+        // Standalone Responses catalogs describe discovery. A recognized remote
+        // Cockpit service instead advertises the model scope granted to its key.
+        if gateway.wire_api.as_deref() == Some("responses") {
+            return Ok(model.to_owned());
+        }
         if let Some(slot) = provider_gateway_model_slots(&models)
             .into_iter()
             .find(|slot| slot.client_model == model)
@@ -66,6 +129,7 @@ fn native_model_route_plan(
             .is_none_or(|key| key.model_routing.is_none() && key.provider_gateway.is_none()),
         gateway: None,
         xai: false,
+        codex_catalog: NativeRouteCodexCatalog::default(),
     };
     let Some(key) = key else {
         return Ok(plan);
@@ -117,7 +181,7 @@ fn native_model_route_plan(
                 || route
                     .native_provider
                     .as_deref()
-                    .is_some_and(|provider| !matches!(provider, "" | "xai"))
+                    .is_some_and(|provider| !matches!(provider, "" | "xai" | "zcode"))
             {
                 return Err(native_error(
                     400,
@@ -138,6 +202,7 @@ fn native_model_route_plan(
             }
             // The explicit route is its own grant. Never merge the default OAuth pool into it.
             plan.account_ids = vec![route.provider_account_id.clone()];
+            plan.account_ids = active_service_account_ids(collection, plan.account_ids);
             plan.provider = true;
             plan.gateway = Some(route.provider_gateway.clone());
         } else {
@@ -185,6 +250,36 @@ mod native_provider_routes_tests {
                 refresh_token: None,
             },
         )
+    }
+
+    #[test]
+    fn native_provider_routes_bundled_gpt_6_2_models_are_listed_and_routable() {
+        let collection = collection();
+        let mut key = key();
+        let account = oauth();
+        let catalog = native_catalog(&collection, Some(&key), &[account.clone()]).unwrap();
+        let models = catalog["models"].as_array().unwrap();
+        let ordered_gpt: Vec<_> = models
+            .iter()
+            .filter_map(|entry| entry["slug"].as_str())
+            .filter(|id| id.starts_with("gpt-"))
+            .take(10)
+            .collect();
+        assert_eq!(ordered_gpt, [
+            "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra",
+            "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra",
+            "gpt-5.6-luna",
+        ]);
+        for model in crate::modules::codex_model_catalog::GPT_6_2_MODELS {
+            assert!(catalog["data"].as_array().unwrap().iter().any(|entry| entry["id"] == model));
+            let entry = models.iter().find(|entry| entry["slug"] == model).unwrap();
+            assert!(entry["service_tiers"].as_array().unwrap().iter().any(|tier| tier["id"] == "ultrafast"));
+            let route = native_model_route_plan(&collection, Some(&key), model).unwrap();
+            assert!(native_model_visible(&collection, Some(&key), &route, &account));
+        }
+        key.allowed_models = vec!["gpt-6.2-sol".into()];
+        let restricted = native_catalog(&collection, Some(&key), &[account]).unwrap();
+        assert!(!restricted["models"].as_array().unwrap().iter().any(|entry| entry["slug"] == "gpt-6.2-astra"));
     }
 
     #[test]
@@ -355,7 +450,7 @@ mod native_provider_routes_tests {
             native_wire_api(&account).unwrap(),
             native_contract::WireApi::Chat
         );
-        let (_, headers, base) = native_account_credentials(account, false).await.unwrap();
+        let (_, headers, base, _) = native_account_credentials(account, false).await.unwrap();
         assert_eq!(headers[AUTHORIZATION], "Bearer live-token");
         assert_eq!(base, "https://example.invalid/v1");
         let mut web = oauth();
@@ -370,12 +465,35 @@ mod native_provider_routes_tests {
             403
         );
     }
+
+    #[tokio::test]
+    async fn anthropic_credentials_use_only_the_selected_authentication_header() {
+        for scheme in ["x-api-key", "bearer"] {
+            let mut account = provider();
+            account.api_wire_api = Some("anthropic".into());
+            account.api_auth_scheme = Some(scheme.into());
+            let (_, headers, _, _) = native_account_credentials(account, false).await.unwrap();
+            if scheme == "bearer" {
+                assert_eq!(headers[AUTHORIZATION], "Bearer live-token");
+                assert!(!headers.contains_key("x-api-key"));
+            } else {
+                assert_eq!(headers["x-api-key"], "live-token");
+                assert!(!headers.contains_key(AUTHORIZATION));
+            }
+        }
+    }
 }
 
 fn native_plan_account_model(
     plan: &NativeModelRoutePlan,
     account: &CodexAccount,
 ) -> Option<String> {
+    // Explicit provider routes do not broaden this grant's catalog. A cold
+    // catalog uses only the pre-existing local Codex model allowlist.
+    if native_is_chatgpt_plan_account(account) {
+        let upstream = native_account_mapped_model(account, &plan.model).unwrap_or(&plan.model);
+        return native_chatgpt_plan_model(&plan.codex_catalog, account, upstream);
+    }
     if plan.provider {
         // An explicit provider catalog can contain additional models not yet in the account catalog.
         account.is_api_key_auth().then(|| plan.model.clone())
@@ -386,20 +504,29 @@ fn native_plan_account_model(
             plan.model.clone()
         };
         if plan.automatic {
-            let slots = automatic_api_service_account_model_slots(account);
-            if !slots.is_empty() {
-                return slots
-                    .into_iter()
-                    .find(|(client, _)| client.trim().eq_ignore_ascii_case(model.trim()))
-                    .map(|(_, upstream)| upstream);
+            if !account.is_api_key_auth() {
+                if let Some(upstream) = native_account_mapped_model(account, &model) {
+                    return plan.codex_catalog.allows_codex_account(upstream).then(|| upstream.to_owned());
+                }
+            }
+            if account.is_api_key_auth() || !account.api_model_catalog.is_empty() {
+                let slots = automatic_api_service_account_model_slots(account);
+                if !slots.is_empty() {
+                    return slots
+                        .into_iter()
+                        .find(|(client, _)| client.trim().eq_ignore_ascii_case(model.trim()))
+                        .map(|(_, upstream)| upstream);
+                }
+            }
+            if !account.is_api_key_auth()
+                && !codex_account::is_grok_upstream_provider(account)
+                && !plan.codex_catalog.allows_codex_account(&model)
+            {
+                return None;
             }
             // Native/empty Responses pools accept the existing hidden routable models,
             // not names that are declared only by a different provider's route.
-            let listed = native_is_reserve_model(&model)
-                || api_service_routable_codex_model_ids()
-                    .iter()
-                    .chain(api_service_supported_codex_model_ids().iter())
-                    .any(|candidate| candidate.eq_ignore_ascii_case(&model));
+            let listed = native_is_reserve_model(&model) || plan.codex_catalog.lists(&model);
             if !listed {
                 return None;
             }
@@ -408,17 +535,30 @@ fn native_plan_account_model(
     }
 }
 
+fn native_plan_requires_account_mapping(plan: &NativeModelRoutePlan, accounts: &[CodexAccount]) -> bool {
+    plan.oauth_only && !plan.codex_catalog.allows_codex_account(&plan.model)
+        && accounts.iter().any(|account| {
+            plan.account_ids.contains(&account.id)
+                && native_is_oauth_authorization_account(account)
+                && native_account_mapped_model(account, &plan.model).is_some()
+        })
+}
+
 include!("codex_local_access_native_automatic.rs");
 
 fn native_wire_api(
     account: &CodexAccount,
 ) -> Result<native_contract::WireApi, native_contract::ServiceError> {
-    if !account.is_api_key_auth() || codex_account::is_grok_upstream_provider(account) {
+    if native_is_chatgpt_plan_account(account)
+        || !account.is_api_key_auth()
+        || codex_account::is_grok_upstream_provider(account)
+    {
         return Ok(native_contract::WireApi::Responses);
     }
     match account.api_wire_api.as_deref().unwrap_or("responses") {
         "responses" => Ok(native_contract::WireApi::Responses),
         "chat_completions" => Ok(native_contract::WireApi::Chat),
+        "anthropic" => Ok(native_contract::WireApi::Anthropic),
         _ => Err(native_error(
             400,
             "unsupported_wire_api",
@@ -428,19 +568,46 @@ fn native_wire_api(
 }
 
 fn native_account_owner(account: &CodexAccount, base_url: &str) -> String {
+    if let Some(registration) = account.official_registration_id.as_deref() {
+        // Preserve the existing grant owner namespace, never the source Codex
+        // workspace owner. The logical account ID is recorded separately.
+        let mut identity = account.clone();
+        identity.official_registration_id = None;
+        identity.id = format!(
+            "{}{registration}",
+            codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX
+        );
+        identity.user_id = None;
+        identity.account_id = None;
+        return native_account_owner(&identity, base_url);
+    }
     // Managed OAuth refreshes keep a principal/workspace. An arbitrary API key
     // replacement has no such identity proof, even when the local record is the
     // same, so it must not reuse the old key's upstream continuation state.
     // Keep only a digest; credentials must never enter the identity database.
-    let credential_scope =
-        if account.is_api_key_auth() && !codex_account::is_grok_upstream_provider(account) {
-            format!(
-                "{:x}",
-                Sha256::digest(account.openai_api_key.as_deref().unwrap_or("").as_bytes())
-            )
-        } else {
-            String::new()
-        };
+    let credential_scope = if codex_account::is_zcode_upstream_provider(account) {
+        format!(
+            "{}:{}",
+            account.api_credential_kind.as_deref().unwrap_or(""),
+            account.api_credential_ref.as_deref().unwrap_or("")
+        )
+    } else if account.is_api_key_auth() && !codex_account::is_grok_upstream_provider(account) {
+        format!(
+            "{:x}",
+            Sha256::digest(account.openai_api_key.as_deref().unwrap_or("").as_bytes())
+        )
+    } else {
+        String::new()
+    };
+    let upstream_scope = if account.api_credential_ref.is_some() {
+        format!(
+            "{}:{}",
+            account.upstream_grok_account_id.as_deref().unwrap_or(""),
+            account.api_credential_ref.as_deref().unwrap_or("")
+        )
+    } else {
+        account.upstream_grok_account_id.as_deref().unwrap_or("").to_string()
+    };
     let agent_scope = account.agent_identity.as_ref().map(|identity| {
         (
             identity.agent_runtime_id.as_str(),
@@ -461,7 +628,7 @@ fn native_account_owner(account: &CodexAccount, base_url: &str) -> String {
         },
         account.user_id.as_deref().unwrap_or(""),
         account.account_id.as_deref().unwrap_or(""),
-        account.upstream_grok_account_id.as_deref().unwrap_or(""),
+        upstream_scope,
         base_url.trim_end_matches('/'),
         credential_scope
     )
@@ -470,12 +637,56 @@ fn native_account_owner(account: &CodexAccount, base_url: &str) -> String {
 async fn native_account_credentials(
     account: CodexAccount,
     force: bool,
-) -> Result<(CodexAccount, axum::http::HeaderMap, String), native_contract::ServiceError> {
+) -> Result<
+    (CodexAccount, axum::http::HeaderMap, String, Option<String>),
+    native_contract::ServiceError,
+> {
     if account.is_web_session_auth() {
         return Err(native_error(
             403,
             "unsupported_account_kind",
             "Web session accounts only support quota inspection",
+        ));
+    }
+    if native_is_chatgpt_plan_account(&account) {
+        let registration_id = account
+            .official_registration_id
+            .as_deref()
+            .or_else(|| account.id.strip_prefix("chatgpt_plan_"))
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                native_error(
+                    401,
+                    "chatgpt_plan_reauthorization_required",
+                    "ChatGPT plan authorization has an invalid registration",
+                )
+            })?;
+        // The independent credential store already moves local crypto/I/O to
+        // blocking workers. Await its single-flight renewal without occupying
+        // the shared Codex credential worker semaphore or a blocking thread.
+        let (token, authorization_revision) = timeout(Duration::from_secs(60), async {
+            if account.official_registration_id.is_some() {
+                crate::modules::chatgpt_plan::inference_snapshot_for_source(
+                    registration_id,
+                    &account.id,
+                    force,
+                )
+                .await
+            } else {
+                crate::modules::chatgpt_plan::inference_snapshot(registration_id, force).await
+            }
+        })
+        .await
+        .map_err(|_| native_credential_error("CHATGPT_PLAN_TIMEOUT"))?
+        .map_err(|error| native_credential_error(&error))?;
+        let mut headers = axum::http::HeaderMap::new();
+        native_insert_bearer(&mut headers, &token)
+            .map_err(|_| native_credential_error("CHATGPT_PLAN_REAUTH_REQUIRED"))?;
+        return Ok((
+            account,
+            headers,
+            "https://api.openai.com/v1".to_string(),
+            Some(authorization_revision),
         ));
     }
     let permit = NATIVE_ACCOUNT_IO
@@ -540,11 +751,24 @@ async fn native_account_credentials(
                 account = updated;
                 headers = auth;
                 "https://chatgpt.com/backend-api/codex".to_string()
+            } else if codex_account::is_zcode_upstream_provider(&account) {
+                let source = crate::modules::zcode_account::load_account(
+                    account.api_credential_ref.as_deref().unwrap_or(""),
+                )
+                .ok_or_else(|| "ZCode account is unavailable".to_string())?;
+                if source.auth_mode != crate::models::zcode::ZcodeAuthMode::ApiKey {
+                    return Err("ZCode source must be an API Key account".to_string());
+                }
+                headers = native_zcode::credential_headers(&source)?;
+                native_zcode::bind_owner(&mut account, &source);
+                native_zcode::base_url(&source).to_string()
             } else if account.is_api_key_auth() {
-                native_insert_bearer(
+                if account.api_wire_api.as_deref() == Some("anthropic") && account.api_auth_scheme.as_deref() != Some("bearer") {
+                    headers.insert("x-api-key", HeaderValue::from_str(account.openai_api_key.as_deref().unwrap_or("")).map_err(|_| "Invalid API key")?);
+                } else { native_insert_bearer(
                     &mut headers,
                     account.openai_api_key.as_deref().unwrap_or(""),
-                )?;
+                )?; }
                 account
                     .api_base_url
                     .clone()
@@ -569,7 +793,7 @@ async fn native_account_credentials(
                     headers.insert("x-openai-fedramp", HeaderValue::from_static("true"));
                 }
             }
-            Ok::<_, String>((account, headers, base_url))
+            Ok::<_, String>((account, headers, base_url, None))
         })
     });
     timeout(Duration::from_secs(60), task)
@@ -582,13 +806,46 @@ async fn native_account_credentials(
             )
         })?
         .map_err(|_| native_error(500, "credential_refresh_failed", "Credential worker failed"))?
-        .map_err(|_| {
+        .map_err(|error| native_credential_error(&error))
+}
+
+fn native_credential_error(error: &str) -> native_contract::ServiceError {
+    match error {
+        "CHATGPT_PLAN_REAUTH_REQUIRED" | "CHATGPT_PLAN_DISCONNECTED" | "CHATGPT_PLAN_NOT_FOUND" => {
             native_error(
                 401,
-                "credentials_unavailable",
-                "Unable to prepare account credentials; check authorization",
+                "chatgpt_plan_reauthorization_required",
+                "ChatGPT plan authorization is unavailable; sign in again",
             )
-        })
+            .with_credential_scope(true)
+        }
+        "CHATGPT_PLAN_PERMISSION_REQUIRED" => native_error(
+            403,
+            "chatgpt_plan_permission_required",
+            "ChatGPT plan usage permission is required",
+        )
+        .with_credential_scope(true),
+        "CHATGPT_PLAN_NOT_VERIFIED" => native_error(
+            403,
+            "chatgpt_plan_verification_required",
+            "Verify the ChatGPT plan authorization before using it in the API service",
+        ),
+        "CHATGPT_PLAN_TIMEOUT" => native_error(
+            504,
+            "chatgpt_plan_temporarily_unavailable",
+            "ChatGPT plan credential renewal timed out; retry later",
+        ),
+        error if error.starts_with("CHATGPT_PLAN_") => native_error(
+            503,
+            "chatgpt_plan_temporarily_unavailable",
+            "ChatGPT plan credentials are temporarily unavailable; retry later",
+        ),
+        _ => native_error(
+            401,
+            "credentials_unavailable",
+            "Unable to prepare account credentials; check authorization",
+        ),
+    }
 }
 
 fn native_insert_bearer(headers: &mut axum::http::HeaderMap, token: &str) -> Result<(), String> {
@@ -610,7 +867,7 @@ fn native_model_visible(
 ) -> bool {
     plan.account_ids.contains(&account.id)
         && native_eligible(account)
-        && (!plan.oauth_only || !account.is_api_key_auth())
+        && (!plan.oauth_only || native_is_oauth_authorization_account(account))
         && !native_xai_base_denied(collection, key, plan, account)
         && native_plan_account_model(plan, account).is_some_and(|upstream| {
             !native_excluded(&collection.excluded_models, &upstream)
@@ -623,6 +880,29 @@ fn native_model_visible(
         })
 }
 
+// The disk catalog and /models must select the same route for capabilities.
+fn native_catalog_model_account<'a>(
+    collection: &CodexLocalAccessCollection,
+    key: Option<&CodexLocalAccessApiKey>,
+    plan: &NativeModelRoutePlan,
+    accounts: &'a [CodexAccount],
+) -> Option<&'a CodexAccount> {
+    let requires_mapping = native_plan_requires_account_mapping(plan, accounts);
+    plan.account_ids.iter().find_map(|id| accounts.iter().find(|account| {
+        &account.id == id
+            && (!requires_mapping || native_account_mapped_model(account, &plan.model).is_some())
+            && (!plan.provider || account.official_registration_id.is_none())
+            && (plan.provider
+                || !accounts.iter().any(|other| {
+                    other.id == account.id && other.official_registration_id.is_some()
+                })
+                || account.official_registration_id.is_some())
+            && native_model_visible(collection, key, plan, account)
+    }))
+}
+
+include!("codex_local_access_native_catalog_tools.rs");
+
 fn native_catalog(
     collection: &CodexLocalAccessCollection,
     key: Option<&CodexLocalAccessApiKey>,
@@ -634,11 +914,13 @@ fn native_catalog(
     if let Some(gateway) = key.and_then(|key| key.provider_gateway.as_ref()) {
         let models = native_gateway_models(gateway);
         candidates.extend(models.iter().cloned());
-        candidates.extend(
-            provider_gateway_model_slots(&models)
+        if gateway.wire_api.as_deref() != Some("responses")
+            && !crate::modules::codex_remote_service::is_known(&gateway.base_url, &gateway.api_key)
+        {
+            candidates.extend(provider_gateway_model_slots(&models)
                 .into_iter()
-                .map(|slot| slot.client_model),
-        );
+                .map(|slot| slot.client_model));
+        }
     } else if automatic {
         let scope = native_scoped_account_ids(collection, key);
         let scoped = accounts
@@ -649,13 +931,26 @@ fn native_catalog(
         let mut fallback = api_service_supported_codex_model_ids();
         fallback.push(CODEX_GPT_RESERVE_MODEL_ID.into());
         candidates.extend(automatic_api_service_pool_model_ids(&scoped, fallback));
+        // Server-provided plan models are already filtered for visibility.
+        // Do not reduce them to the older Codex client's recommended set.
+        for account in scoped
+            .iter()
+            .filter(|account| native_is_chatgpt_plan_account(account))
+        {
+            candidates.extend(account.api_model_catalog.iter().cloned());
+        }
     } else {
         for account in accounts {
             if account.is_api_key_auth() {
-                if key.is_some_and(|key| key.model_routing.is_some()) {
+                if key.is_some_and(|key| key.model_routing.is_some())
+                    && !native_is_chatgpt_plan_account(account)
+                {
                     continue;
                 }
                 candidates.extend(account.api_model_catalog.iter().cloned());
+                if native_is_chatgpt_plan_account(account) && account.api_model_catalog.is_empty() {
+                    candidates.extend(api_service_supported_codex_model_ids());
+                }
                 candidates.extend(
                     account
                         .api_model_mappings
@@ -685,6 +980,11 @@ fn native_catalog(
             .iter()
             .map(|alias| alias.alias.clone()),
     );
+    let scoped_ids = native_scoped_account_ids(collection, key);
+    candidates.extend(accounts.iter()
+        .filter(|account| scoped_ids.contains(&account.id) && native_is_oauth_authorization_account(account))
+        .flat_map(|account| &account.api_model_mappings)
+        .map(|mapping| mapping.client_model.clone()));
     let mut ids = Vec::new();
     let mut selected = Vec::new();
     for candidate in candidates {
@@ -702,10 +1002,7 @@ fn native_catalog(
         let Ok(plan) = native_model_route_plan(collection, key, &model) else {
             continue;
         };
-        if let Some(account) = accounts
-            .iter()
-            .find(|account| native_model_visible(collection, key, &plan, account))
-        {
+        if let Some(account) = native_catalog_model_account(collection, key, &plan, accounts) {
             ids.push(exposed.clone());
             selected.push((
                 exposed,
@@ -716,38 +1013,29 @@ fn native_catalog(
         }
     }
     let mut value = codex_protocol::build_codex_client_models_response(&ids);
+    if automatic {
+        apply_profile_model_ordering(&mut value);
+    }
+    let remote_templates = native_catalog_remote_templates(accounts);
     if let Some(models) = value["models"].as_array_mut() {
-        for model in models {
+        for model in models.iter_mut() {
             if let Some((_, upstream, account, plan)) = selected
                 .iter()
                 .find(|(id, _, _, _)| model["slug"].as_str() == Some(id.as_str()))
             {
+                native_apply_catalog_tool_capabilities(model, collection, key, plan, accounts);
                 model["prefer_websockets"] = json!(native_catalog_prefers_websockets(
                     collection, key, plan, account
                 ));
-                if let Some(window) = account
-                    .api_model_context_windows
-                    .get(upstream)
-                    .filter(|window| **window > 0)
-                {
-                    model["context_window"] = json!(window);
-                    model["max_context_window"] = json!(window);
-                    model["auto_compact_token_limit"] =
-                        json!(codex_protocol::derived_auto_compact_token_limit(*window));
-                }
                 if account.is_api_key_auth() {
                     let vision = native_catalog_vision(collection, plan, account, upstream);
-                    model["input_modalities"] = if vision {
-                        json!(["text", "image"])
-                    } else {
-                        json!(["text"])
-                    };
+                    apply_provider_catalog_image_input(model, vision);
                     if automatic {
                         let display = codex_account::provider_model_display_name(&plan.model);
                         if display.trim() != plan.model.trim() {
                             model["display_name"] = json!(display);
                         }
-                        if let Some(template) = account_model_template(account, &plan.model)
+                        if let Some(template) = remote_templates.get(&(account.id.clone(),upstream.clone())).cloned().or_else(|| account_model_template(account, &plan.model))
                             .or_else(|| account_model_template(account, upstream))
                         {
                             for field in ["supported_reasoning_levels", "default_reasoning_level"] {
@@ -758,16 +1046,53 @@ fn native_catalog(
                         }
                     }
                 }
+                native_apply_oauth_mapping_metadata(model, account, &plan.model, upstream);
+                if let Some(template) = remote_templates.get(&(account.id.clone(),upstream.clone()))
+                {
+                    let keep_recommended_priority = automatic
+                        && model["slug"].as_str()
+                            .and_then(crate::modules::codex_model_catalog::recommended_model_rank)
+                            .is_some();
+                    for field in REMOTE_MODEL_FIELDS {
+                        if keep_recommended_priority && *field == "priority" {
+                            continue;
+                        }
+                        if let Some(value) = template.get(*field) { model[*field] = value.clone(); }
+                    }
+                }
+                native_apply_catalog_account_metadata(model, account, &plan.model, upstream);
             }
         }
+        models.sort_by_key(|model| model["priority"].as_i64().unwrap_or(i64::MAX));
     }
-    value["object"] = json!("list");
-    value["data"] = json!(selected
+    // The public and Codex client views must advertise the same image input
+    // support after the selected route's aliases and metadata have been applied.
+    let client_vision: HashMap<_, _> = value["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let slug = model["slug"].as_str()?;
+            let modalities = model["input_modalities"].as_array()?;
+            Some((slug, modalities.iter().any(|value| value == "image")))
+        })
+        .collect();
+    let public_models = selected
         .iter()
-        .map(|(id, upstream, account, plan)| native_public_model_entry(
-            collection, plan, account, id, upstream
-        ))
-        .collect::<Vec<_>>());
+        .map(|(id, upstream, account, plan)| {
+            let vision = client_vision.get(id.as_str()).copied()
+                .unwrap_or_else(|| native_catalog_vision(collection, plan, account, upstream));
+            native_public_model_entry(
+                account,
+                id,
+                upstream,
+                remote_templates.get(&(account.id.clone(), upstream.clone())),
+                vision,
+            )
+        })
+        .collect::<Vec<_>>();
+    value["object"] = json!("list");
+    value["data"] = json!(public_models);
     Ok(value)
 }
 
@@ -777,7 +1102,13 @@ async fn native_models(
 ) -> Result<Value, native_contract::ServiceError> {
     let collection = host.collection().await?;
     let key = native_caller_key(&collection, caller)?;
-    let mut ids = native_scoped_account_ids(&collection, key);
+    native_model_catalog_snapshot(host,caller,&collection,key).await.map(|(catalog,_)|catalog)
+}
+
+async fn native_model_catalog_snapshot(host:&NativeHostBridge, caller:&native_contract::Caller,
+    collection:&CodexLocalAccessCollection,key:Option<&CodexLocalAccessApiKey>)
+    ->Result<(Value,Vec<CodexAccount>),native_contract::ServiceError> {
+    let mut ids = native_scoped_account_ids(collection, key);
     if let Some(routing) = key.and_then(|key| key.model_routing.as_ref()) {
         ids.extend(
             routing
@@ -789,10 +1120,89 @@ async fn native_models(
     ids.extend(collection.image_generation_account_ids.iter().cloned());
     ids.sort();
     ids.dedup();
-    let accounts = host.load_accounts(ids).await?;
+    let raw_accounts = host.load_accounts(ids.clone()).await?;
+    let mut accounts = host
+        .load_routing_accounts(
+            ids,
+            caller.id != NATIVE_INTERNAL_CALLER
+                && key.is_none_or(|key| key.provider_gateway.is_none()),
+        )
+        .await?;
+    if key.is_some_and(|key| key.model_routing.is_some()) {
+        accounts.extend(
+            raw_accounts
+                .iter()
+                .filter(|account| {
+                    collection
+                        .official_account_bindings
+                        .contains_key(&account.id)
+                })
+                .cloned(),
+        );
+    }
     let mut catalog = native_catalog(&collection, key, &accounts)?;
-    native_append_image_models(&mut catalog, &collection, key, &accounts);
-    Ok(catalog)
+    native_append_image_models(
+        &mut catalog,
+        &collection,
+        key,
+        if collection.image_generation_account_ids.is_empty() {
+            &accounts
+        } else {
+            &raw_accounts
+        },
+    );
+    Ok((catalog,accounts))
+}
+
+// Some(ZERO) is ready now; Some(delay) is a known quota reset; None means
+// quota policy cannot predict recovery. Reservation and entitlement denials
+// must not be interpreted as promises that the account recovers at reset.
+fn native_model_quota_retry_wait(
+    collection: &CodexLocalAccessCollection,
+    account: &CodexAccount,
+    model: &str,
+) -> Option<Duration> {
+    if native_model_quota_allows(collection, account, model) {
+        return Some(Duration::ZERO);
+    }
+    if (native_is_reserve_model(model) && !account.is_api_key_auth())
+        || !native_bound_quota_reserve_allows(collection, account)
+    {
+        return None;
+    }
+    let now = now_ms();
+    let snapshot = pool_account_quota_cooldown(collection, account, now)?;
+    if !snapshot.active(now) {
+        // The reset may have elapsed between the first policy check and now.
+        return native_model_quota_allows(collection, account, model)
+            .then_some(Duration::ZERO);
+    }
+    snapshot
+        .reset_at_ms
+        .map(|reset| Duration::from_millis(reset.saturating_sub(now).max(0) as u64))
+}
+
+fn native_pool_quota_floor_error(
+    collection: &CodexLocalAccessCollection,
+    account: &CodexAccount,
+    model: &str,
+) -> Option<native_contract::ServiceError> {
+    if native_is_reserve_model(model) || native_is_chatgpt_plan_account(account) {
+        return None;
+    }
+    let floor = configured_pool_quota_floor(collection, account)?;
+    let now = now_ms();
+    let cooldown = account_quota_cooldown_at_floor(account, now, floor)?;
+    if !cooldown.active(now) {
+        return None;
+    }
+    Some(native_error(429, "quota_reserved", "Account reached its configured minimum remaining quota")
+        .with_retry_after(cooldown.reset_at_ms.map(|reset| Duration::from_millis(reset.saturating_sub(now) as u64)))
+        .with_error_details(json!({
+            "code": "quota_reserved",
+            "message": "Account reached its configured minimum remaining quota",
+            "minimumRemainingPercent": floor,
+        })))
 }
 
 async fn native_select_route(
@@ -800,7 +1210,19 @@ async fn native_select_route(
     caller: &native_contract::Caller,
     request: native_contract::RouteRequest,
 ) -> Result<native_contract::Route, native_contract::ServiceError> {
-    let first = native_select_route_once(host, caller, request.clone()).await;
+    native_select_route_with_owner_wait(host, caller, request, false).await
+}
+
+async fn native_select_route_with_owner_wait(
+    host: &NativeHostBridge,
+    caller: &native_contract::Caller,
+    request: native_contract::RouteRequest,
+    rebuild_available: bool,
+) -> Result<native_contract::Route, native_contract::ServiceError> {
+    // Route preparation contains credential, proxy and installation futures.
+    // Keep its state on the heap when nested inside an HTTP cooldown retry;
+    // otherwise repeated polling/moves approach the default thread stack limit.
+    let first = Box::pin(native_select_route_once(host, caller, request.clone(), rebuild_available)).await;
     let Err(error) = &first else {
         return first;
     };
@@ -809,9 +1231,12 @@ async fn native_select_route(
         .retry_after
         .filter(|wait| !wait.is_zero() && *wait <= max_wait)
     {
-        if matches!(error.code, "no_available_account" | "account_cooling") {
+        if matches!(
+            error.code,
+            "no_available_account" | "account_cooling" | "usage_limit_reached"
+        ) {
             tokio::time::sleep(wait).await;
-            return native_select_route_once(host, caller, request).await;
+            return Box::pin(native_select_route_once(host, caller, request, rebuild_available)).await;
         }
     }
     first
@@ -820,12 +1245,77 @@ async fn native_select_route(
 async fn native_select_route_once(
     host: &NativeHostBridge,
     caller: &native_contract::Caller,
-    request: native_contract::RouteRequest,
+    mut request: native_contract::RouteRequest,
+    rebuild_available: bool,
 ) -> Result<native_contract::Route, native_contract::ServiceError> {
-    let collection = host.collection().await?;
+    let mut collection = host.collection().await?;
+    if caller.id == NATIVE_INTERNAL_CALLER {
+        collection.account_quota_floors.clear();
+    }
     let key = native_caller_key(&collection, caller)?;
     let public_model = native_model_for_key(&collection, key, &request.model)?;
     let plan = native_model_route_plan(&collection, key, &public_model)?;
+    // A continuation pins the credential namespace, never an account's currently
+    // selected mode. Only the current explicit binding can translate that pin.
+    if let Some(grant) = request
+        .preferred_account_id
+        .as_deref()
+        .and_then(|id| id.strip_prefix(codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX))
+    {
+        if !plan
+            .account_ids
+            .iter()
+            .any(|id| Some(id) == request.preferred_account_id.as_ref())
+        {
+            let matches = collection
+                .official_account_bindings
+                .iter()
+                .filter(|(source, id)| id.as_str() == grant && plan.account_ids.contains(source))
+                .collect::<Vec<_>>();
+            if caller.id == NATIVE_INTERNAL_CALLER || matches.len() != 1 {
+                return Err(native_error(
+                    409,
+                    "account_binding_unavailable",
+                    "The original authorization is no longer selected",
+                ));
+            }
+            let (source, _) = matches[0];
+            let association_valid = if !plan.provider
+                && native_official_fallback_operation(host, caller, &request)
+            {
+                // A paused/expired official credential does not revoke the
+                // independently valid source association. Mapping still owns
+                // the mandatory safe-history rebuild before using local OAuth.
+                crate::modules::chatgpt_plan::official_route_snapshot(grant, source, &plan.model)
+                    .await
+                    .map(|_| ())
+            } else {
+                crate::modules::chatgpt_plan::validate_source_binding(grant, source)
+                    .await
+                    .map(|_| ())
+            };
+            association_valid.map_err(|_| {
+                native_error(
+                    409,
+                    "account_binding_unavailable",
+                    "The original authorization binding is unavailable",
+                )
+            })?;
+            request.preferred_account_id = Some(source.clone());
+        }
+    }
+    if caller.id != NATIVE_INTERNAL_CALLER
+        && request
+            .preferred_account_id
+            .as_deref()
+            .is_some_and(|id| service_account_paused(&collection, id))
+    {
+        return Err(native_error(
+            503,
+            "service_member_paused",
+            "This API service member is paused",
+        ));
+    }
     let model = plan.model.clone();
     let ids = if caller.id == NATIVE_INTERNAL_CALLER {
         let target = request.target_account_id.as_ref().ok_or_else(|| {
@@ -863,17 +1353,48 @@ async fn native_select_route_once(
         ),
     )
     .await?;
-    let mut accounts = host.load_accounts(ids).await?;
+    let mut accounts = host
+        .load_routing_accounts(ids, caller.id != NATIVE_INTERNAL_CALLER && !plan.provider)
+        .await?;
+    let scope_fingerprint = native_official_scope_fingerprint(&collection, caller);
+    let mut local_fallbacks = native_official_preflight_fallbacks(
+        host,
+        caller,
+        &collection,
+        key,
+        &plan,
+        &request,
+        &mut accounts,
+    )
+    .await;
+    if request
+        .auxiliary
+        .as_deref()
+        .is_some_and(|operation| operation != "responses.websocket")
+        && !accounts.is_empty()
+        && accounts.iter().all(native_is_chatgpt_plan_account)
+    {
+        return Err(native_chatgpt_plan_auxiliary_error(
+            request
+                .auxiliary
+                .as_deref()
+                .expect("auxiliary operation checked"),
+        ));
+    }
+    let requires_mapping = native_plan_requires_account_mapping(&plan, &accounts);
     accounts.retain(|account| {
         native_eligible(account)
+            && (!requires_mapping || native_account_mapped_model(account, &plan.model).is_some())
             && native_auxiliary_eligible(account, request.auxiliary.as_deref())
             && !request.excluded_account_ids.contains(&account.id)
-            && (!plan.oauth_only || !account.is_api_key_auth())
+            && !account.official_registration_id.as_ref().is_some_and(|id| {
+                request.excluded_account_ids.contains(&format!(
+                    "{}{id}",
+                    codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX
+                ))
+            })
+            && (!plan.oauth_only || native_is_oauth_authorization_account(account))
             && !native_xai_base_denied(&collection, key, &plan, account)
-            && !(collection.restrict_free_accounts
-                && account.plan_type.as_deref() == Some("free")
-                && !account.is_api_key_auth()
-                && !account.is_agent_identity_auth())
             && native_operation_model(
                 &collection,
                 &plan,
@@ -882,8 +1403,7 @@ async fn native_select_route_once(
                 request.image_input,
             )
             .is_some_and(|upstream| {
-                native_model_quota_allows(&collection, account, &upstream)
-                    && !native_excluded(&collection.excluded_models, &upstream)
+                !native_excluded(&collection.excluded_models, &upstream)
                     && !key.is_some_and(|key| native_excluded(&key.excluded_models, &upstream))
                     && !collection.account_model_rules.iter().any(|rule| {
                         rule.account_id == account.id
@@ -893,38 +1413,109 @@ async fn native_select_route_once(
                     })
             })
     });
-    let mut closest_cooldown = None;
-    {
-        let cooldowns = host.cooldowns.lock().map_err(|_| {
-            native_error(503, "service_unavailable", "Account state is unavailable")
-        })?;
-        accounts.retain(|account| {
+    native_filter_capability_backups(&collection, &plan, &request, &mut accounts)?;
+    // Quota reservation uses a separate coordinator lock. Resolve quota readiness
+    // first, then combine it with in-memory cooldowns without nesting those locks.
+    let mut reserved_owner_error = None;
+    let mut pool_quota_floor_error = None;
+    let quota_candidates: HashMap<_, _> = accounts
+        .iter()
+        .filter_map(|account| {
             let upstream = native_operation_model(
                 &collection,
                 &plan,
                 account,
                 request.auxiliary.as_deref(),
                 request.image_input,
-            )
-            .unwrap_or_else(|| model.clone());
-            let wait = native_cooldown_wait(
-                &cooldowns,
-                &account.id,
-                &upstream,
-                collection.disable_cooling,
-                Instant::now(),
-            );
+            )?;
+            if let Some(error) = native_pool_quota_floor_error(&collection, account, &upstream) {
+                if request.preferred_account_id.as_ref() == Some(&account.id) {
+                    reserved_owner_error = Some(error.with_local_rejected_account(account.id.clone()));
+                    return None;
+                }
+                pool_quota_floor_error.get_or_insert(error);
+            }
+            let wait = native_model_quota_retry_wait(&collection, account, &upstream);
+            if wait.is_none()
+                && request.preferred_account_id.as_ref() == Some(&account.id)
+                && !native_is_chatgpt_plan_account(account)
+                && (!native_is_reserve_model(&upstream)
+                    || account.is_api_key_auth()
+                    || account_has_gpt_reserve_entitlement(account))
+            {
+                reserved_owner_error = quota_reserve_policy(&collection, &account.id)
+                    .and_then(|reserve| {
+                        let runtime = quota_reserve_coordinator().lock().ok()?;
+                        quota_reserve_admission_error(&reserve, account, runtime.accounts.get(&account.id))
+                    })
+                    .map(|error| error.with_local_rejected_account(account.id.clone()));
+            }
+            // Keep the mapped model even when a quota reset time is unknown.
+            Some((account.id.clone(), (upstream, wait)))
+        })
+        .collect();
+    // An eligible continuation owner can be temporarily protected by the local
+    // reserve. Let the request layer check whether its history can be rebuilt.
+    if let Some(error) = reserved_owner_error {
+        return Err(error);
+    }
+    let mut closest_cooldown = None;
+    let mut owner_quota_exhausted = false;
+    let mut all_candidates_usage_exhausted = !accounts.is_empty();
+    let confirmed_quota_failover;
+    {
+        let cooldowns = host.cooldowns.lock().map_err(|_| {
+            native_error(503, "service_unavailable", "Account state is unavailable")
+        })?;
+        confirmed_quota_failover = request.excluded_account_ids.iter().any(|id| {
+            native_confirmed_quota_active(&cooldowns, id, &model, Instant::now())
+        });
+        accounts.retain(|account| {
+            let Some((upstream, quota_wait)) = quota_candidates.get(&account.id) else {
+                all_candidates_usage_exhausted = false;
+                return false;
+            };
+            let now = Instant::now();
+            let now_ms = now_ms();
+            let snapshot_exhausted = !native_is_reserve_model(upstream)
+                && !native_is_chatgpt_plan_account(account)
+                && pool_account_quota_cooldown(&collection, account, now_ms)
+                    .is_some_and(|quota| quota.active(now_ms));
+            let confirmed_exhausted = native_confirmed_quota_active(&cooldowns, &account.id, upstream, now);
+            all_candidates_usage_exhausted &= snapshot_exhausted || confirmed_exhausted;
+            let Some(quota_wait) = *quota_wait else {
+                return false;
+            };
+            let memory_wait = if native_is_chatgpt_plan_account(account) {
+                Duration::ZERO
+            } else {
+                native_cooldown_wait(
+                    &cooldowns,
+                    &account.id,
+                    upstream,
+                    collection.disable_cooling,
+                    now,
+                )
+                .unwrap_or(Duration::ZERO)
+            };
+            if rebuild_available && request.preferred_account_id.as_ref() == Some(&account.id) {
+                owner_quota_exhausted = !quota_wait.is_zero()
+                    || native_confirmed_quota_active(&cooldowns, &account.id, upstream, now);
+            }
+            // Both barriers must expire; an ordinary cooldown cannot shorten
+            // the real quota window, including when soft cooling is disabled.
+            let wait = quota_wait.max(memory_wait);
             if request
                 .preferred_account_id
                 .as_ref()
                 .is_none_or(|id| id == &account.id)
             {
-                if let Some(wait) = wait {
+                if !wait.is_zero() {
                     closest_cooldown =
                         Some(closest_cooldown.map_or(wait, |current: Duration| current.min(wait)));
                 }
             }
-            wait.is_none()
+            wait.is_zero()
         });
     }
     // A known continuation owner can be temporarily cooling even while another
@@ -936,9 +1527,31 @@ async fn native_select_route_once(
             "account_cooling",
             "The original account is temporarily cooling; retry this conversation after the indicated delay",
         )
-        .with_retry_after(closest_cooldown));
+        .with_retry_after(if owner_quota_exhausted && !accounts.is_empty() {
+            // The caller has a verified rebuild and will try the remaining pool now.
+            None
+        } else {
+            closest_cooldown
+        }));
     }
     if accounts.is_empty() {
+        if all_candidates_usage_exhausted
+            && request.preferred_account_id.is_none()
+            && request.capability_fallback_from.is_none()
+        {
+            if let Some(error) = pool_quota_floor_error {
+                return Err(error);
+            }
+            return Err(native_usage_exhausted_error(closest_cooldown));
+        }
+        if request.capability_fallback_from.is_some() {
+            return Err(native_error(
+                503,
+                "capability_fallback_no_compatible_account",
+                "No compatible account is available within this API key's model scope",
+            )
+            .with_retry_after(closest_cooldown));
+        }
         return Err(native_error(
             503,
             "no_available_account",
@@ -953,12 +1566,28 @@ async fn native_select_route_once(
         request.target_account_id.as_deref(),
     );
     native_sort_accounts_scoped(host, &mut accounts, &collection, key, &routing_namespace);
-    if plan.automatic {
+    if request.auxiliary.as_deref() == Some("search") {
+        // Preserve the native OAuth search path when a scoped OAuth account
+        // is available. A compatible relay can serve API-key-only pools.
+        accounts.sort_by_key(CodexAccount::is_api_key_auth);
+    } else if plan.automatic {
         // The old automatic gateway exhausts native candidates before provider routes.
         // Preserve the configured selection order within each group.
         accounts.sort_by_key(|account| {
-            automatic_api_service_provider_route_eligible(account)
-                && !codex_account::is_grok_upstream_provider(account)
+            automatic_api_service_provider_route_eligible(
+                account,
+                || native_automatic_upstream_models(&collection, account),
+            ) && !codex_account::is_grok_upstream_provider(account)
+        });
+    }
+    if request.capability_fallback_from.is_some() {
+        accounts.sort_by_key(|account| {
+            collection
+                .capability_fallback
+                .account_ids
+                .iter()
+                .position(|id| id == &account.id)
+                .unwrap_or(usize::MAX)
         });
     }
     if host.collection_override.is_some() {
@@ -1005,9 +1634,10 @@ async fn native_select_route_once(
         if let Some(position) = accounts.iter().position(|account| &account.id == preferred) {
             // A hard opaque/recovery pin overrides scheduling. A soft cached
             // account does not bypass the preferred/regular/backup tier policy.
+            let now = chrono::Utc::now().timestamp();
             if request.preferred_account_id.is_some()
-                || native_account_rank(&accounts[position], &collection, key).0
-                    == native_account_rank(&accounts[0], &collection, key).0
+                || native_account_rank(&accounts[position], &collection, key, now).0
+                    == native_account_rank(&accounts[0], &collection, key, now).0
             {
                 accounts.swap(0, position);
             }
@@ -1020,26 +1650,129 @@ async fn native_select_route_once(
             .with_retry_after(closest_cooldown));
         }
     }
-    let affinity_selected = preferred
-        .as_ref()
-        .is_some_and(|id| accounts.first().is_some_and(|account| &account.id == id));
-    if affinity_selected {
+    let soft_affinity_selected = !confirmed_quota_failover
+        && preferred.as_ref().is_some_and(|id| accounts.first().is_some_and(|account| &account.id == id));
+    let has_ready_backups = accounts.len() > 1;
+    if request.preferred_account_id.is_some() {
         accounts.truncate(1);
     }
     drop(bindings);
-    let (position, permit) =
-        native_acquire_account_permit(host, &collection, &accounts, request.requires_permit)
-            .await?;
-    let account = accounts.swap_remove(position);
-    let upstream_model = native_operation_model(
-        &collection,
-        &plan,
-        &account,
-        request.auxiliary.as_deref(),
-        request.image_input,
-    )
-    .ok_or_else(|| native_error(403, "model_not_allowed", "Selected model is unavailable"))?;
-    let route = native_route_for_reserved_account(
+    let admission_deadline = Instant::now() + native_account_concurrency_wait(&collection);
+    let mut admission_settings = None;
+    let mut use_affinity = soft_affinity_selected;
+    let (account, upstream_model, permit) = loop {
+        let settings = admission_settings.as_ref().unwrap_or(&collection);
+        let (position, permit) = if use_affinity && accounts.len() > 1 {
+            Box::pin(native_acquire_affinity_permit(
+                host,
+                settings,
+                &accounts,
+                request.requires_permit,
+            ))
+            .await?
+        } else {
+            native_acquire_account_permit(host, settings, &accounts, request.requires_permit)
+                .await?
+        };
+        let account = &accounts[position];
+        let upstream_model = native_operation_model(
+            &collection,
+            &plan,
+            account,
+            request.auxiliary.as_deref(),
+            request.image_input,
+        )
+        .ok_or_else(|| native_error(403, "model_not_allowed", "Selected model is unavailable"))?;
+        // Another request can cool this account while its semaphore is queued.
+        // Recheck the mapped model after admission, without holding the state
+        // lock across a wait or charging an upstream attempt for a local skip.
+        let (cooldown, quota_exhausted) = if native_is_chatgpt_plan_account(account) {
+            (None, false)
+        } else {
+            let states = host.cooldowns.lock().map_err(|_| {
+                native_error(503, "service_unavailable", "Account state is unavailable")
+            })?;
+            let now = Instant::now();
+            (
+                native_cooldown_wait(
+                    &states,
+                    &account.id,
+                    &upstream_model,
+                    collection.disable_cooling,
+                    now,
+                ),
+                native_confirmed_quota_active(&states, &account.id, &upstream_model, now),
+            )
+        };
+        let Some(wait) = cooldown else {
+            break (accounts.swap_remove(position), upstream_model, permit);
+        };
+        drop(permit);
+        accounts.remove(position);
+        closest_cooldown = Some(closest_cooldown.map_or(wait, |current| current.min(wait)));
+        if request.preferred_account_id.is_some() {
+            return Err(native_error(503, "account_cooling",
+                "The original account is temporarily cooling; retry this conversation after the indicated delay")
+                .with_retry_after(if rebuild_available && quota_exhausted && has_ready_backups {
+                    None
+                } else {
+                    Some(wait)
+                }));
+        }
+        if accounts.is_empty() {
+            let error = if request.capability_fallback_from.is_some() {
+                native_error(
+                    503,
+                    "capability_fallback_no_compatible_account",
+                    "No compatible account is available within this API key's model scope",
+                )
+            } else {
+                native_error(
+                    503,
+                    "no_available_account",
+                    "No compatible account is available for this model",
+                )
+            };
+            return Err(error.with_retry_after(closest_cooldown));
+        }
+        // Each newly cooled candidate is removed once. Reuse the remaining
+        // admission budget instead of granting another full wait per account.
+        use_affinity = false;
+        admission_settings
+            .get_or_insert_with(|| collection.clone())
+            .account_concurrency_wait_ms = admission_deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+    };
+    let preflight_fallback = local_fallbacks.remove(&account.id);
+    check_budget_pricing(&collection, key, &upstream_model)?;
+    let selected_official = account.official_registration_id.clone();
+    let source_id = account.id.clone();
+    // Capture the grant before credential refresh or any other preparation await.
+    // Re-reading a new grant after an old preparation failed would bless stale work.
+    let official_snapshot = if native_official_fallback_operation(host, caller, &request) {
+        match selected_official.as_deref() {
+            Some(id) if !source_id.starts_with(codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX) => Some(
+                crate::modules::chatgpt_plan::official_route_snapshot(
+                    id,
+                    &source_id,
+                    &upstream_model,
+                )
+                .await
+                .map_err(|_| {
+                    native_error(
+                        409,
+                        "official_fallback_authorization_changed",
+                        "Selected official authorization changed before preparation",
+                    )
+                })?,
+            ),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let route_result = native_route_for_reserved_account(
         host,
         &collection,
         account,
@@ -1051,7 +1784,43 @@ async fn native_select_route_once(
             Some("responses.websocket" | "realtime")
         ),
     )
-    .await?;
+    .await;
+    let mut route = match route_result {
+        Ok(route) => route,
+        // This candidate was rejected locally, before it could be sent
+        // upstream. Let the request layer decide whether its history can be
+        // safely routed elsewhere; the host cannot inspect that history.
+        Err(error) if error.code == "quota_reserved" => {
+            return Err(error.with_local_rejected_account(source_id));
+        }
+        Err(error)
+            if official_snapshot.is_some() && native_official_prepare_recoverable(&error) =>
+        {
+            let snapshot = official_snapshot.expect("official snapshot checked");
+            let failure = native_contract::OfficialFallbackFailure {
+                status: error.status,
+                code: error.code.to_string(),
+                message: Some(error.message.clone()),
+                retry_after: error.retry_after,
+                trigger_stage: "preflight",
+            };
+            native_prepare_official_local_fallback(
+                host,
+                caller,
+                request.clone(),
+                NativeOfficialLocalIntent { snapshot, failure },
+                &scope_fingerprint,
+            )
+            .await?
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(intent) = preflight_fallback {
+        route = native_attach_official_fallback(host, caller, route, intent, &scope_fingerprint)
+            .await?;
+    } else if route.chatgpt_plan {
+        route.authorization_scope_fingerprint = Some(scope_fingerprint);
+    }
     native_commit_routing_cursor(host, &routing_namespace, &route.account_id);
     // A settings transition invalidates old in-flight preparations too. Soft
     // state has only TTL retention; capacity never blocks new conversations.
@@ -1068,6 +1837,19 @@ async fn native_select_route_once(
         }
     }
     Ok(route)
+}
+
+// Keep genuine service/model-scope failures separate from a pool whose
+// compatible credentials are positively known to have exhausted usage.
+fn native_usage_exhausted_error(wait: Option<Duration>) -> native_contract::ServiceError {
+    let message = "All compatible accounts have exhausted their usage quota; wait for quota reset or select an account with available quota";
+    native_error(429, "usage_limit_reached", message)
+        .with_retry_after(wait)
+        .with_error_details(json!({
+            "code":"usage_limit_reached",
+            "type":"usage_limit_error",
+            "message":message
+        }))
 }
 
 async fn native_acquire_selection_guard(
@@ -1151,7 +1933,131 @@ fn native_account_concurrency_wait(collection: &CodexLocalAccessCollection) -> D
     )
 }
 
-async fn native_acquire_account_permit(
+// Keep the additional admission state on the heap. This function sits inside
+// deeply nested HTTP/WS retry futures, including the unprotected fast path.
+fn native_acquire_account_permit<'a>(
+    host: &'a NativeHostBridge,
+    collection: &'a CodexLocalAccessCollection,
+    accounts: &'a [CodexAccount],
+    reserve_permit: bool,
+) -> futures_util::future::BoxFuture<
+    'a,
+    Result<(usize, Option<Arc<dyn Send + Sync>>), native_contract::ServiceError>,
+> {
+    Box::pin(native_acquire_account_permit_impl(
+        host,
+        collection,
+        accounts,
+        reserve_permit,
+    ))
+}
+
+// A soft binding can wait for its existing concurrency slot, but a quota
+// rejection during admission must leave the already eligible backups reachable.
+async fn native_acquire_affinity_permit(
+    host: &NativeHostBridge,
+    collection: &CodexLocalAccessCollection,
+    accounts: &[CodexAccount],
+    reserve_permit: bool,
+) -> Result<(usize, Option<Arc<dyn Send + Sync>>), native_contract::ServiceError> {
+    match native_acquire_account_permit(host, collection, &accounts[..1], reserve_permit).await {
+        Err(error) if error.code == "quota_reserved" => {
+            native_acquire_account_permit(host, collection, &accounts[1..], reserve_permit)
+                .await
+                .map(|(index, permit)| (index + 1, permit))
+        }
+        result => result,
+    }
+}
+
+async fn native_acquire_account_permit_impl(
+    host: &NativeHostBridge,
+    collection: &CodexLocalAccessCollection,
+    accounts: &[CodexAccount],
+    reserve_permit: bool,
+) -> Result<(usize, Option<Arc<dyn Send + Sync>>), native_contract::ServiceError> {
+    if !reserve_permit {
+        return native_acquire_account_concurrency_permit(host, collection, accounts, false).await;
+    }
+    let local_reserved = collection.bound_oauth_quota_reserve.is_some()
+        && accounts.iter().any(|account| {
+            !native_is_chatgpt_plan_account(account)
+                && collection.bound_oauth_account_id.as_deref() == Some(account.id.as_str())
+        });
+    let shared_reserved = quota_reserve_coordinator()
+        .lock()
+        .ok()
+        .is_some_and(|runtime| {
+            runtime.strict_policy.as_ref().is_some_and(|(id, _)| {
+                accounts
+                    .iter()
+                    .any(|account| !native_is_chatgpt_plan_account(account) && &account.id == id)
+            })
+        });
+    if !local_reserved && !shared_reserved {
+        return native_acquire_account_concurrency_permit(host, collection, accounts, true).await;
+    }
+    let deadline = Instant::now() + native_account_concurrency_wait(collection);
+    let mut candidates: Vec<usize> = (0..accounts.len()).collect();
+    let mut last_error = None;
+    while !candidates.is_empty() {
+        let available: Vec<_> = candidates
+            .iter()
+            .map(|index| accounts[*index].clone())
+            .collect();
+        let mut settings = collection.clone();
+        settings.account_concurrency_wait_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        let (position, concurrency) =
+            native_acquire_account_concurrency_permit(host, &settings, &available, true).await?;
+        let index = candidates[position];
+        // This check runs after the semaphore wait, against the latest shared evidence.
+        let quota = if native_is_chatgpt_plan_account(&accounts[index]) {
+            Ok(None)
+        } else {
+            acquire_quota_admission(collection, &accounts[index])
+        };
+        match quota {
+            Ok(quota) => {
+                let permit = if concurrency.is_none() && quota.is_none() {
+                    None
+                } else {
+                    Some(Arc::new((concurrency, quota)) as Arc<dyn Send + Sync>)
+                };
+                return Ok((index, permit));
+            }
+            Err(error) if error.code == "quota_reserved" => {
+                drop(concurrency);
+                last_error = Some(error.with_local_rejected_account(accounts[index].id.clone()));
+                candidates.remove(position);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        native_error(
+            503,
+            "no_available_account",
+            "No compatible account is available for this model",
+        )
+    }))
+}
+
+// Match Go's account wait queue and release the slot on success, timeout or cancellation.
+const NATIVE_ACCOUNT_MAX_WAITING: u64 = 100;
+struct NativeAccountWaitGuard<'a>(&'a AtomicU64);
+impl Drop for NativeAccountWaitGuard<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
+fn native_account_wait_slot(host: &NativeHostBridge) -> Result<NativeAccountWaitGuard<'_>, native_contract::ServiceError> {
+    host.account_waiters.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+        (count < NATIVE_ACCOUNT_MAX_WAITING).then_some(count + 1)
+    }).map_err(|_| native_error(429, "account_busy", "Account concurrency wait queue is full"))?;
+    Ok(NativeAccountWaitGuard(&host.account_waiters))
+}
+
+async fn native_acquire_account_concurrency_permit(
     host: &NativeHostBridge,
     collection: &CodexLocalAccessCollection,
     accounts: &[CodexAccount],
@@ -1199,6 +2105,7 @@ async fn native_acquire_account_permit(
             "Account concurrency limit reached",
         ));
     }
+    let _wait_slot = native_account_wait_slot(host)?;
     // Wait once for any candidate, without multiplying the configured wait by
     // the pool size. Dropping the other futures cancels their reservations.
     let mut waiting: futures_util::stream::FuturesUnordered<_> = gates
@@ -1225,9 +2132,41 @@ async fn native_route_for_reserved_account(
     http1_only: bool,
 ) -> Result<native_contract::Route, native_contract::ServiceError> {
     let account = native_prepare_account(account, force_refresh).await?;
-    let (account, mut headers, base_url) =
+    let (account, mut headers, base_url, official_authorization_revision) =
         native_account_credentials(account, force_refresh).await?;
-    let chatgpt = !account.is_api_key_auth();
+    if account.official_registration_id.is_some()
+        && !host
+            .selected_authorization_current(
+                &account.id,
+                account.official_registration_id.as_deref(),
+                official_authorization_revision.as_deref(),
+            )
+            .await
+    {
+        return Err(native_error(
+            409,
+            "account_binding_unavailable",
+            "Selected official authorization changed",
+        ));
+    }
+    if let Some(error) = native_pool_quota_floor_error(collection, &account, &upstream_model) {
+        return Err(error);
+    }
+    if let Some(reserve) = quota_reserve_policy(collection, &account.id)
+        .filter(|_| !native_is_chatgpt_plan_account(&account))
+    {
+        let runtime = quota_reserve_coordinator().lock().map_err(|_| {
+            native_error(503, "quota_unavailable", "Quota admission is unavailable")
+        })?;
+        if quota_reserve_decision(&reserve, &account, runtime.accounts.get(&account.id)).0 {
+            return Err(
+                native_error(429, "quota_reserved", "OAuth quota is reserved")
+                    .with_retry_after(Some(Duration::from_secs(5))),
+            );
+        }
+    }
+    let chatgpt_plan = native_is_chatgpt_plan_account(&account);
+    let chatgpt = !account.is_api_key_auth() && !chatgpt_plan;
     for value in headers.values_mut() {
         value.set_sensitive(true);
     }
@@ -1258,8 +2197,13 @@ async fn native_route_for_reserved_account(
                 "Installation identity worker is unavailable",
             )
         })?;
+    #[cfg(test)]
+    let identity_fixture = host.identity_fixture.clone();
     let installation_profile = tokio::task::spawn_blocking(move || {
         let _permit = profile_permit;
+        #[cfg(test)]
+        return identity_fixture.resolve(&profile_account);
+        #[cfg(not(test))]
         crate::modules::codex_api_identity::resolve(&profile_account)
     })
     .await
@@ -1278,7 +2222,11 @@ async fn native_route_for_reserved_account(
         )
     })?;
     let wire_api = native_wire_api(&account)?;
-    if wire_api == native_contract::WireApi::Responses && !headers.contains_key("x-xai-token-auth")
+    let remote_cockpit = crate::modules::codex_remote_service::is_known_account(&account);
+    if wire_api == native_contract::WireApi::Responses
+        && !chatgpt_plan
+        && !remote_cockpit
+        && !headers.contains_key("x-xai-token-auth")
     {
         crate::modules::codex_api_identity::apply_headers(&installation_profile, &mut headers)
             .map_err(|_| {
@@ -1298,7 +2246,7 @@ async fn native_route_for_reserved_account(
         .await
         .ok()
         .and_then(Result::ok)
-        .and_then(|config| (config.speed == CodexAppSpeed::Fast).then(|| "priority".to_string()))
+        .and_then(|config| config.speed.service_tier().map(str::to_string))
     } else {
         None
     };
@@ -1323,9 +2271,26 @@ async fn native_route_for_reserved_account(
         crate::modules::grok_client_version::refresh_in_background(client.clone());
     }
     Ok(native_contract::Route {
+        official_fallback_registration_id: None,
+        official_fallback_authorization_revision: None,
+        authorization_scope_fingerprint: None,
+        official_fallback_failure: None,
+        continuity_account_id: account
+            .official_registration_id
+            .as_ref()
+            .map(|id| format!("{}{id}", codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX)),
+        official_registration_id: account.official_registration_id.clone().or_else(|| {
+            account
+                .id
+                .strip_prefix(codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX)
+                .map(str::to_owned)
+        }),
         account_id: account.id.clone(),
         owner_id,
-        installation_profile: Some(installation_profile),
+        // The final Cockpit host owns account installation rewriting. Preserve
+        // the client's installation until that host records its request scope.
+        installation_profile: (!chatgpt_plan && !remote_cockpit).then_some(installation_profile),
+        official_authorization_revision,
         transport_identity: Some(transport_identity),
         base_url,
         model: upstream_model,
@@ -1334,6 +2299,7 @@ async fn native_route_for_reserved_account(
         proxy_url: proxy,
         proxy_route,
         chatgpt,
+        chatgpt_plan,
         wire_api,
         compact_endpoint: grok_endpoint.clone(),
         websocket_endpoint: grok_endpoint,
@@ -1341,7 +2307,23 @@ async fn native_route_for_reserved_account(
         default_service_tier,
     })
 }
+fn native_chatgpt_plan_auxiliary_error(operation: &str) -> native_contract::ServiceError {
+    let message = if operation == "search" {
+        "This gateway's official-authorization route does not implement the standalone Codex /alpha/search endpoint. Use the original local Codex gateway for this endpoint. Responses web_search is a separate capability."
+            .to_string()
+    } else {
+        format!("This gateway's official-authorization route does not implement standalone operation '{operation}'. Select a compatible service account for this endpoint.")
+    };
+    native_error(400, "subscription_sharing_unsupported_capability", &message)
+        .with_error_details(json!({"code":"subscription_sharing_unsupported_capability","message":message,"param":"endpoint"}))
+}
+
 fn native_auxiliary_eligible(account: &CodexAccount, operation: Option<&str>) -> bool {
+    if native_is_chatgpt_plan_account(account) {
+        // A client Responses socket is bridged to public HTTP/SSE. It does not
+        // grant access to any additional upstream endpoint or hosted tool.
+        return operation.is_none() || operation == Some("responses.websocket");
+    }
     let ordinary_oauth = !account.is_api_key_auth()
         && !account.is_agent_identity_auth()
         && !account.is_web_session_auth()
@@ -1351,7 +2333,9 @@ fn native_auxiliary_eligible(account: &CodexAccount, operation: Option<&str>) ->
         Some("responses.websocket") => true,
         Some("audio.transcriptions") => ordinary_oauth || account.is_api_key_auth(),
         Some("audio.translations" | "audio.speech") => account.is_api_key_auth(),
-        Some("search" | "realtime") => ordinary_oauth,
+        Some("search") => ordinary_oauth
+            || (account.is_api_key_auth() && !codex_account::is_grok_upstream_provider(account)),
+        Some("realtime") => ordinary_oauth,
         Some(_) => false,
     }
 }
@@ -1362,7 +2346,13 @@ fn native_operation_model(
     operation: Option<&str>,
     image_input: bool,
 ) -> Option<String> {
-    if operation.is_none() || operation == Some("responses.websocket") {
+    let provider_search_model = operation == Some("search") && account.is_api_key_auth();
+    // Only the existing OAuth search accepts an omitted model. A provider
+    // could otherwise choose an upstream default outside the caller's scope.
+    if provider_search_model && plan.model.is_empty() {
+        return None;
+    }
+    if operation.is_none() || operation == Some("responses.websocket") || provider_search_model {
         let model = native_plan_account_model(plan, account)?;
         if !plan.provider
             && native_is_reserve_model(&model)
@@ -1370,11 +2360,22 @@ fn native_operation_model(
         {
             return None;
         }
-        return Some(if image_input {
+        if native_is_spark_model(&model)
+            && !account.is_api_key_auth()
+            && !account_has_available_spark_quota(account)
+        {
+            return None;
+        }
+        let model = if image_input {
             native_plan_vision_model(collection, plan, account, &model)
         } else {
             model
-        });
+        };
+        return if native_is_chatgpt_plan_account(account) {
+            native_chatgpt_plan_model(&plan.codex_catalog, account, &model)
+        } else {
+            Some(model)
+        };
     }
     let model = account
         .api_model_mappings
@@ -1404,39 +2405,104 @@ fn native_append_image_models(
     };
     for account in accounts
         .iter()
+        .filter(|account| !service_account_paused(collection, &account.id))
         .filter(|account| image_ids.contains(&account.id) && native_eligible(account))
     {
         let family = &collection.image_generation_model;
-        if !native_image_source_allowed(collection, account, family)
-            || !native_image_model_allowed(collection, key, account, family)
+        let source_models = image_api_model_ids(account);
+        let explicit_models = source_models
+            .iter()
+            .map(String::as_str)
+            .filter(|model| image_model_matches_selection(model, family));
+        let compatibility_name = (family.trim() == "gpt-image-2.5").then_some("gpt-image-2");
+        for model in std::iter::once(family.as_str())
+            .chain(explicit_models)
+            .chain(compatibility_name)
         {
-            continue;
-        }
-        let Some(actual) = native_image_source_model(collection, account, family) else {
-            continue;
-        };
-        for model in [family.clone(), actual] {
+            if !native_image_source_allowed(collection, account, model)
+                || !native_image_model_allowed(collection, key, account, model)
+            {
+                continue;
+            }
             let exposed = key
                 .and_then(|key| key.model_prefix.as_ref())
                 .filter(|v| !v.is_empty())
                 .map(|prefix| format!("{}/{model}", prefix.trim_end_matches('/')))
-                .unwrap_or(model);
-            if native_model_for_key(collection, key, &exposed).is_ok()
-                && !data.iter().any(|entry| entry["id"] == exposed)
+                .unwrap_or_else(|| model.to_owned());
+            let Ok(resolved) = native_image_model_for_public_name(collection, key, &exposed, false)
+            else {
+                continue;
+            };
+            if Some(model) == compatibility_name
+                && native_image_selection_model(collection, &resolved) != family.trim()
             {
-                data.push(
-                    json!({"id":exposed,"object":"model","owned_by":"configured-image-source"}),
-                );
+                continue;
+            }
+            if let Some(entry) = data.iter_mut().find(|entry| entry["id"] == exposed) {
+                entry["cockpit_image"] = json!(true);
+            } else {
+                data.push(json!({"id":exposed,"object":"model","owned_by":"configured-image-source","cockpit_image":true}));
             }
         }
     }
 }
 
 #[cfg(test)]
+#[path = "codex_local_access_native_chatgpt_plan_tests.rs"]
+mod native_chatgpt_plan_tests;
+
+#[cfg(test)]
+pub(crate) use native_chatgpt_plan_tests::assert_chatgpt_plan_cold_catalog_real_http;
+#[cfg(test)]
+pub(crate) use native_chatgpt_plan_tests::assert_chatgpt_plan_mixed_key_real_host;
+
+#[cfg(test)]
 mod native_image_catalog_tests {
     use super::*;
+
     #[test]
-    fn native_image_catalog_exposes_only_selected_allowed_full_model_ids() {
+    fn native_image_catalog_includes_a_key_allowed_variant_even_when_default_is_excluded() {
+        let mut collection: CodexLocalAccessCollection = serde_json::from_value(json!({
+            "enabled": true, "port": 1455, "apiKey": "fixture", "accountIds": [],
+            "createdAt": 1, "updatedAt": 1, "imageGenerationModel": "gpt-image-2.5",
+            "imageGenerationAccountIds": ["image"],
+            "imageGenerationAccountModels": {"image": "gpt-image-2.5-flare"}
+        }))
+        .unwrap();
+        collection.excluded_models.push("gpt-image-2.5".into());
+        let account = CodexAccount::new_api_key(
+            "image".into(),
+            "test@example.invalid".into(),
+            "token".into(),
+            CodexApiProviderMode::Custom,
+            Some("https://example.invalid/v1".into()),
+            None,
+            None,
+            vec![
+                "gpt-image-2.5-flare".into(),
+                "gpt-image-2.5-sunburst".into(),
+                "gpt-image-2-flare".into(),
+            ],
+        );
+        let key: CodexLocalAccessApiKey = serde_json::from_value(json!({
+            "id":"key", "label":"key", "key":"fixture-key", "modelPrefix":"team",
+            "allowedModels":["gpt-image-2.5-sunburst", "gpt-image-2-flare"]
+        }))
+        .unwrap();
+        let mut catalog = json!({"data":[]});
+        native_append_image_models(&mut catalog, &collection, Some(&key), &[account.clone()]);
+        assert_eq!(catalog["data"].as_array().unwrap().len(), 1);
+        assert_eq!(catalog["data"][0]["id"], "team/gpt-image-2.5-sunburst");
+
+        collection
+            .image_generation_deleted_models
+            .push("gpt-image-2.5-sunburst".into());
+        let mut catalog = json!({"data":[]});
+        native_append_image_models(&mut catalog, &collection, Some(&key), &[account]);
+        assert_eq!(catalog["data"], json!([]));
+    }
+    #[test]
+    fn native_image_catalog_respects_source_and_model_permissions() {
         let mut collection:CodexLocalAccessCollection=serde_json::from_value(json!({"enabled":true,"port":1455,"apiKey":"fixture","accountIds":[],"createdAt":1,"updatedAt":1})).unwrap();
         collection.image_generation_account_ids = vec!["image".into()];
         collection.image_generation_model = "gpt-image-2.5".into();
@@ -1455,7 +2521,46 @@ mod native_image_catalog_tests {
         );
         let mut catalog = json!({"object":"list","data":[]});
         native_append_image_models(&mut catalog, &collection, None, &[account.clone()]);
-        assert_eq!(catalog["data"].as_array().unwrap().len(), 2);
+        let image_models = catalog["data"].as_array().unwrap();
+        assert_eq!(image_models.len(), 3);
+        for id in ["gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2"] {
+            assert!(image_models
+                .iter()
+                .any(|model| model["id"] == id && model["cockpit_image"] == true));
+        }
+
+        let mut no_source = json!({"data":[]});
+        native_append_image_models(&mut no_source, &collection, None, &[]);
+        assert_eq!(no_source["data"], json!([]));
+
+        collection.model_aliases = serde_json::from_value(json!([
+            {"sourceModel":"gpt-6.1-sol","alias":"gpt-image-2"}
+        ])).unwrap();
+        let mut conflicting_alias = json!({"data":[{"id":"gpt-image-2","object":"model"}]});
+        native_append_image_models(
+            &mut conflicting_alias,
+            &collection,
+            None,
+            std::slice::from_ref(&account),
+        );
+        assert!(conflicting_alias["data"][0]["cockpit_image"].is_null());
+        collection.model_aliases.clear();
+
+        collection.excluded_models.push("gpt-image-2".into());
+        let mut no_alias = json!({"data":[]});
+        native_append_image_models(
+            &mut no_alias,
+            &collection,
+            None,
+            std::slice::from_ref(&account),
+        );
+        assert_eq!(no_alias["data"].as_array().unwrap().len(), 2);
+        assert!(no_alias["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|model| model["id"] != "gpt-image-2"));
+
         collection.excluded_models.push("gpt-image-*".into());
         let mut denied = json!({"data":[]});
         native_append_image_models(&mut denied, &collection, None, &[account]);

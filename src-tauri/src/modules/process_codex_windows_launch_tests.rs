@@ -1,10 +1,11 @@
 use super::*;
 
 #[test]
-fn default_exe_clears_profile_environment_and_stale_user_data_arguments() {
+fn default_exe_clears_cli_and_profile_overrides_and_stale_user_data_arguments() {
     let mut command = Command::new("never-executed-chatgpt.exe");
     command.env("CODEX_HOME", "old-home");
     command.env("CODEX_ELECTRON_USER_DATA_PATH", "old-data");
+    command.env("CODEX_CLI_PATH", "old-codex.exe");
     let args = vec![
         "--user-data-dir=old".into(),
         "--user-data-dir".into(),
@@ -12,7 +13,7 @@ fn default_exe_clears_profile_environment_and_stale_user_data_arguments() {
         "--remote-debugging-port=9222".into(),
     ];
     prepare_codex_windows_default_command(&mut command, &args, None);
-    for name in ["CODEX_HOME", "CODEX_ELECTRON_USER_DATA_PATH"] {
+    for name in ["CODEX_HOME", "CODEX_ELECTRON_USER_DATA_PATH", "CODEX_CLI_PATH"] {
         assert!(command
             .get_envs()
             .any(|(key, value)| key == name && value.is_none()));
@@ -163,21 +164,20 @@ fn package() -> CodexRegisteredLaunch {
 }
 
 #[test]
-fn default_registration_probe_requires_exact_app_identity_and_gui() {
-    for invalid in ["", "pkg", "!App", "pkg!", "pkg!App!Other"] {
-        assert!(
-            build_codex_default_registered_launch_probe(invalid).is_err(),
-            "{invalid}"
-        );
-    }
-    let script = build_codex_default_registered_launch_probe(" OpenAI.Codex_pub!O'Brien ").unwrap();
-    assert!(script.contains("$family = 'OpenAI.Codex_pub'"));
-    assert!(script.contains("$appId = 'O''Brien'"));
-    assert!(script.contains("$application.Id -ne $appId"));
+fn default_registration_probe_uses_selected_path_and_exact_package_identity() {
+    let script = build_codex_registered_launch_probe(Path::new(
+        r"C:\Program Files\WindowsApps\OpenAI.Codex_1_x64__pub\app\ChatGPT.exe",
+    ));
+    assert!(script.contains("$storeFamily = 'openai.codex_pub'"));
+    assert!(script.contains("$isTarget = $candidate -ieq $target"));
+    assert!(script.contains("$pkg.PackageFamilyName -ieq $storeFamily"));
     assert!(script.contains("-ieq 'ChatGPT.exe'"));
     assert!(script.contains("[IO.Path]::IsPathRooted($relative)"));
-    assert!(script.contains("$exe.StartsWith($root + '\\'"));
-    assert!(script.contains("$matches.Count -ne 1"));
+    assert!(script.contains("$candidate.StartsWith($root + '\\'"));
+    assert!(script.contains("$matches.Count -gt 1"));
+    assert!(!script.contains("Get-StartApps"));
+    let quoted = build_codex_registered_launch_probe(Path::new(r"D:\O'Brien\ChatGPT.exe"));
+    assert!(quoted.contains(r"D:\O''Brien\ChatGPT.exe"));
 }
 
 #[cfg(target_os = "windows")]
@@ -185,8 +185,9 @@ fn default_registration_probe_requires_exact_app_identity_and_gui() {
 fn default_registration_resolves_selected_gui_and_rejects_runner() {
     // Real PowerShell parsing with fake registration; no desktop is launched.
     let setup = r#"
+function Get-StartApps { throw 'StartApps must not override the selected path' }
 function Get-AppxPackage {
-  [PSCustomObject]@{ Version=[version]'26.924'; PackageFamilyName='OpenAI.Codex_pub'; InstallLocation='C:\Program Files\WindowsApps\OpenAI.Codex_26.924_x64__pub' }
+  [PSCustomObject]@{ Version=[version]'26.924'; PackageFamilyName='OpenAI.Codex_pub'; InstallLocation='D:\Codex' }
 }
 function Get-AppxPackageManifest {
   [PSCustomObject]@{ Package=@{ Applications=@{ Application=@(
@@ -196,30 +197,40 @@ function Get-AppxPackageManifest {
 }
 function Test-Path { return $true }
 "#;
-    let probe = build_codex_default_registered_launch_probe("OpenAI.Codex_pub!Gui").unwrap();
-    let output = codex_launch_powershell_output(&format!("{setup}\n{probe}")).unwrap();
+    let probe = build_codex_registered_launch_probe(Path::new(r"D:\Codex\app\ChatGPT.exe"));
+    let output = codex_launch_powershell_output(&format!(
+        "{setup}\nWrite-Output 'probe starting'\n{probe}\nWrite-Output 'probe finished'"
+    )).unwrap();
     let registered = parse_codex_registered_launch(&output).unwrap().unwrap();
     assert_eq!(registered.app_id, "Gui");
     assert!(registered.executable.ends_with(r"app\ChatGPT.exe"));
-    for id in ["Runner", "Missing"] {
-        let probe =
-            build_codex_default_registered_launch_probe(&format!("OpenAI.Codex_pub!{id}")).unwrap();
-        assert!(codex_launch_powershell_output(&format!("{setup}\n{probe}")).is_err());
-    }
+    let runner =
+        build_codex_registered_launch_probe(Path::new(r"D:\Codex\app\resources\codex.exe"));
+    let output = codex_launch_powershell_output(&format!("{setup}\n{runner}")).unwrap();
+    assert!(parse_codex_registered_launch(&output).is_err());
+    let missing = build_codex_registered_launch_probe(Path::new(r"D:\Missing\ChatGPT.exe"));
+    let output = codex_launch_powershell_output(&format!("{setup}\n{missing}")).unwrap();
+    assert!(parse_codex_registered_launch(&output).unwrap().is_none());
 }
 
 #[test]
 fn registration_response_requires_gui_identity() {
-    assert!(parse_codex_registered_launch("null").unwrap().is_none());
-    let registered = parse_codex_registered_launch(r#"{"family_name":"OpenAI.Codex_publisher","app_id":"Gui","executable":"D:\\WindowsApps\\new\\app\\ChatGPT.exe"}"#).unwrap().unwrap();
+    let frame = |payload| format!("{CODEX_REGISTRATION_RESULT_PREFIX}{payload}");
+    let empty = frame("null");
+    assert!(parse_codex_registered_launch(&empty).unwrap().is_none());
+    let valid = frame(r#"{"family_name":"OpenAI.Codex_publisher","app_id":"Gui","executable":"D:\\WindowsApps\\new\\app\\ChatGPT.exe"}"#);
+    let registered = parse_codex_registered_launch(&format!("probe started\r\n\u{feff}{valid}\r\nprobe finished\r\n"))
+        .unwrap().unwrap();
     assert_eq!(registered.app_id, "Gui");
     for invalid in [
-        "",
-        "warning: null",
-        r#"{"family_name":"","app_id":"App","executable":"ChatGPT.exe"}"#,
-        r#"{"family_name":"pkg","app_id":"App","executable":"resources/codex.exe"}"#,
+        String::new(),
+        "warning: null".to_string(),
+        frame(r#"{"family_name":"","app_id":"App","executable":"ChatGPT.exe"}"#),
+        frame(r#"{"family_name":"pkg","app_id":"App","executable":"resources/codex.exe"}"#),
+        frame("null unexpected"),
+        format!("{empty}\n{valid}"),
     ] {
-        assert!(parse_codex_registered_launch(invalid).is_err(), "{invalid}");
+        assert!(parse_codex_registered_launch(&invalid).is_err(), "{invalid}");
     }
 }
 
@@ -443,6 +454,7 @@ fn managed_and_default_commands_keep_selected_profiles_and_proxy_environment() {
         ),
         ("CODEX_HOME".into(), "wrong-home".into()),
         ("CODEX_ELECTRON_USER_DATA_PATH".into(), "wrong-data".into()),
+        ("CODEX_CLI_PATH".into(), "old-codex.exe".into()),
     ];
     let args = vec![
         "--user-data-dir=old".into(),
@@ -481,6 +493,7 @@ fn managed_and_default_commands_keep_selected_profiles_and_proxy_environment() {
             Some("http://user:secret@127.0.0.1:9123")
         );
         assert!(env[codex_package_launcher::PAYLOAD_ENV].is_none());
+        assert!(env["CODEX_CLI_PATH"].is_none());
         assert_eq!(
             request
                 .args
@@ -694,7 +707,16 @@ fn default_child_receives_proxy_and_selected_home_without_console() {
         .collect::<Vec<_>>();
     env.push(("CODEX_HOME".into(), "wrong-home".into()));
     env.push(("CODEX_ELECTRON_USER_DATA_PATH".into(), "wrong-data".into()));
-    let script = "$values=@{};foreach($key in @('ALL_PROXY','HTTP_PROXY','HTTPS_PROXY','CODEX_HOME','CODEX_ELECTRON_USER_DATA_PATH','COCKPIT_CODEX_PACKAGE_LAUNCH_PAYLOAD')){$values[$key]=[Environment]::GetEnvironmentVariable($key,'Process')};$values|ConvertTo-Json -Compress";
+    let script = r#"
+$values = @{}
+foreach ($key in @('ALL_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'CODEX_HOME',
+                    'CODEX_ELECTRON_USER_DATA_PATH', 'COCKPIT_CODEX_PACKAGE_LAUNCH_PAYLOAD')) {
+    $values[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+}
+$json = $values | ConvertTo-Json -Compress
+$bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+[Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)
+"#;
     for selected_home in [None, Some(r"D:\李杰\Codex Home")] {
         let mut request = request(selected_home, None, &[], &env);
         request.executable = PathBuf::from(std::env::var("SystemRoot").unwrap())

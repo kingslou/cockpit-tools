@@ -1,21 +1,23 @@
 import {
   isCodexApiKeyAccount,
+  isCodexChatgptPlanAccount,
   isCodexAgentIdentityAccount,
   isCodexWebSessionAccount,
   type CodexAccount,
 } from '../types/codex';
 
 export type CodexImageAccountModels = Record<string, string>;
-export const DEFAULT_CODEX_IMAGE_MODELS = ['gpt-image-2.5', 'gpt-image-2'];
+export const CODEX_OAUTH_IMAGE_MODELS = ['gpt-image-2', 'gpt-image-2.5', 'gpt-image-2.5-sunburst', 'gpt-image-2.5-flare', 'gpt-image-2.6', 'gpt-image-2.6-sunburst', 'gpt-image-2.6-flare'];
+export const DEFAULT_CODEX_IMAGE_MODELS = ['gpt-image-2.6', 'gpt-image-2.5', 'gpt-image-2'];
 
 /** 发现只读取已有模型目录，不探测网络，也不把视频型号加入图片目录。 */
 export function discoverImageModels(accounts: CodexAccount[]): string[] {
-  return [...new Set(accounts.flatMap((account) => [...(account.api_model_catalog ?? []), ...Object.values(account.api_image_generation_account_models ?? {})])
+  return [...new Set(accounts.filter((account) => !isCodexChatgptPlanAccount(account)).flatMap((account) => [...(account.api_model_catalog ?? []), ...Object.values(account.api_image_generation_account_models ?? {})])
     .map((id) => id.trim()).filter((id) => id.length <= 200 && !/\s|[\x00-\x1f\x7f]/u.test(id) &&
       (id.startsWith('gpt-image-') || id.startsWith('grok-imagine-image')) && !id.toLowerCase().includes('video')))];
 }
 
-/** 裸2/2.5按族筛选，其他自定义全名只exact匹配。 */
+/** 裸2/2.5/2.6按族筛选，其他自定义全名只exact匹配。 */
 export function isImageModelInFamily(model: string, family?: string | null): boolean {
   const selected = family?.trim();
   const actual = model.trim();
@@ -25,15 +27,17 @@ export function isImageModelInFamily(model: string, family?: string | null): boo
 }
 
 export function imageModelsForAccount(account: CodexAccount, family?: string | null, deleted: string[] = []): string[] {
+  if (isCodexChatgptPlanAccount(account)) return [];
   return [...new Set((account.api_model_catalog ?? []).map((id) => id.trim()).filter((id) => isImageModelInFamily(id, family) && !deleted.includes(id)))];
 }
 
 export function isImageGenerationEligibleAccount(account: CodexAccount, model?: string | null, deleted: string[] = []): boolean {
+  if (isCodexChatgptPlanAccount(account)) return false;
   if (isCodexAgentIdentityAccount(account) || isCodexWebSessionAccount(account)) return false;
   const selected = model?.trim();
   if (!selected) return false;
   if (isCodexApiKeyAccount(account)) return imageModelsForAccount(account, selected, deleted).length > 0;
-  return DEFAULT_CODEX_IMAGE_MODELS.includes(selected) && !deleted.includes(selected) && !(account.plan_type || '').trim().toLowerCase().includes('free');
+  return CODEX_OAUTH_IMAGE_MODELS.includes(selected) && !deleted.includes(selected) && !(account.plan_type || '').trim().toLowerCase().includes('free');
 }
 
 export function eligibleImageAccountIds(ids: string[], accounts: CodexAccount[], model?: string | null, deleted: string[] = []): string[] {

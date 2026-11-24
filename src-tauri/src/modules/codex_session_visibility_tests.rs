@@ -12,6 +12,31 @@ use super::*;
         assert_eq!(facts.session_meta_count, 1);
     }
 
+    #[test]
+    fn deep_repair_reads_split_markers_and_timestamps_without_loading_payloads() {
+        use std::io::Read;
+
+        let header = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"model_provider\":\"relay\"}}\n";
+        let event = "{\"payload\":{\"type\":\"user_message\",\"text\":\"🙂\",\"encrypted_content\":\"value\",\"createdAt\":1700000000000}}\n";
+        let event = event.as_bytes();
+        let emoji_split = event.iter().position(|&byte| byte == 0xf0).unwrap() + 2;
+        let marker_split = event
+            .windows(b"encrypted".len())
+            .position(|part| part == b"encrypted")
+            .unwrap()
+            + 4;
+        let input = header
+            .as_slice()
+            .chain(&event[..emoji_split])
+            .chain(&event[emoji_split..marker_split])
+            .chain(&event[marker_split..]);
+        let scan = scan_rollout_summary(input).unwrap();
+        assert_eq!(scan.provider_facts().thread_id.as_deref(), Some("thread-1"));
+        assert!(scan.markers.has_user_event);
+        assert!(scan.markers.contains_encrypted_content);
+        assert_eq!(scan.activity_ms, Some(1700000000000));
+    }
+
     fn make_temp_dir(prefix: &str) -> PathBuf {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -143,6 +168,62 @@ use super::*;
     }
 
     #[test]
+    fn quick_repair_skips_missing_rollouts() {
+        let data_dir = make_temp_dir("codex-session-missing-rollout-test");
+        let plain_path = write_quick_repair_rollout_reference(
+            &data_dir,
+            "plain",
+            Path::new("sessions/rollout-plain.jsonl"),
+            b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"plain\"}}\n",
+        );
+        let compressed_path = data_dir.join("sessions/rollout-compressed.jsonl.zst");
+        let compressed = zstd::stream::encode_all(
+            &b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"compressed\"}}\n"[..],
+            1,
+        )
+        .expect("compress rollout");
+        fs::write(&compressed_path, &compressed).expect("write compressed rollout");
+        let connection = Connection::open(data_dir.join(STATE_DB_FILE)).expect("open sqlite");
+        for (id, path) in [
+            ("missing", "sessions/rollout-missing.jsonl"),
+            ("compressed", "sessions/rollout-compressed.jsonl"),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO threads (id, rollout_path, model_provider, has_user_event, first_user_message, thread_source)
+                     VALUES (?1, ?2, 'openai', 0, 'hello', '')",
+                    (id, path),
+                )
+                .expect("insert thread");
+        }
+        drop(connection);
+
+        let options = repair_options(CodexSessionVisibilityRepairMode::Quick);
+        let scan = count_sqlite_rows_to_update_for_options(
+            &data_dir,
+            "relay",
+            options,
+            &RepairTargetSelection::default(),
+        )
+        .expect("scan quick repair");
+        assert_eq!(scan.rows_to_update, 2);
+
+        let summary =
+            repair_session_visibility_quick_for_instance("instance", "Instance", &data_dir, false)
+                .expect("quick repair");
+        assert_eq!(summary.updated_sqlite_row_count, 2);
+        assert_eq!(read_thread_provider(&data_dir, "missing"), "openai");
+        assert_eq!(read_thread_provider(&data_dir, "plain"), "relay");
+        assert_eq!(read_thread_provider(&data_dir, "compressed"), "relay");
+        assert!(plain_path.is_file());
+        assert_eq!(
+            fs::read(compressed_path).expect("read compressed rollout"),
+            compressed
+        );
+        fs::remove_dir_all(&data_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
     fn quick_repair_skips_compressed_referenced_rollout() {
         let data_dir = make_temp_dir("codex-session-compressed-reference-test");
         let rollout_bytes = [0x28, 0xb5, 0x2f, 0xfd, 0xff, 0x00];
@@ -157,6 +238,7 @@ use super::*;
             "compressed-instance",
             "Compressed instance",
             &data_dir,
+            false,
         )
         .expect("compressed rollout should not abort quick repair");
 
@@ -187,6 +269,7 @@ use super::*;
             "non-utf8-instance",
             "Non UTF-8 instance",
             &data_dir,
+            false,
         )
         .expect("non UTF-8 rollout should not abort quick repair");
 
@@ -441,6 +524,11 @@ use super::*;
             )
             .expect("insert rows");
         drop(connection);
+
+        fs::create_dir_all(data_dir.join("sessions")).expect("create sessions directory");
+        for name in ["visible", "preview"] {
+            fs::write(data_dir.join(format!("sessions/{name}.jsonl")), "").expect("write rollout");
+        }
 
         let options = repair_options(CodexSessionVisibilityRepairMode::Quick);
         let selection = RepairTargetSelection::default();
@@ -910,23 +998,33 @@ use super::*;
                     git_branch TEXT,
                     thread_source TEXT,
                     has_user_event INTEGER,
-                    first_user_message TEXT
+                    first_user_message TEXT,
+                    recency_at INTEGER,
+                    recency_at_ms INTEGER
                 );
                 CREATE TABLE thread_spawn_edges (child_thread_id TEXT);",
             )
             .expect("create state schema");
         connection
             .execute(
-                "INSERT INTO threads VALUES ('user-1', '', 10, 20, 'User chat', 'C:\\\\repo', 'cli', 'old', 'main', 'user', 0, 'hello')",
+                "INSERT INTO threads VALUES ('user-1', '', 10, 20, 'User chat', 'C:\\\\repo', 'cli', 'old', 'main', 'user', 0, 'hello', 60, 60250)",
                 [],
             )
             .expect("insert user thread");
         connection
             .execute(
-                "INSERT INTO threads VALUES ('child-1', '', 11, 21, 'Child', 'C:\\\\repo', '{\"subagent\":{}}', 'old', NULL, 'subagent', 0, '')",
+                "INSERT INTO threads VALUES ('child-1', '', 11, 21, 'Child', 'C:\\\\repo', '{\"subagent\":{}}', 'old', NULL, 'subagent', 0, '', 21, 21000)",
                 [],
             )
             .expect("insert child thread");
+        connection
+            .execute_batch(
+                "INSERT INTO threads (id, created_at, updated_at, recency_at, recency_at_ms, thread_source) VALUES
+                    ('previously-repaired', 12, 40, 75, 75125, 'user'),
+                    ('observed-by-client', 13, 50, 55, 55000, 'user'),
+                    ('legacy', 14, 30, NULL, NULL, 'user');",
+            )
+            .expect("insert catalog ordering fixtures");
         connection
             .execute("INSERT INTO thread_spawn_edges VALUES ('child-1')", [])
             .expect("insert spawn edge");
@@ -970,7 +1068,13 @@ use super::*;
                  INSERT INTO local_thread_catalog (
                     host_id, thread_id, display_title, source_created_at, source_updated_at,
                     cwd, source_kind, model_provider, observation_sequence, thread_source
-                 ) VALUES ('local', 'child-1', 'Child', 11, 21, 'C:\\repo', 'subagent', 'old', 1, 'subagent');",
+                 ) VALUES ('local', 'child-1', 'Child', 11, 21, 'C:\\repo', 'subagent', 'old', 1, 'subagent');
+                 INSERT INTO local_thread_catalog (
+                    host_id, thread_id, display_title, source_created_at, source_updated_at,
+                    source_kind, model_provider, observation_sequence, source_recency_at
+                 ) VALUES
+                    ('local', 'previously-repaired', 'Earlier repair', 12, 40, 'cli', 'relay', 2, 40),
+                    ('local', 'observed-by-client', 'Client observation', 13, 50, 'cli', 'old', 3, 80);",
             )
             .expect("create catalog schema");
         drop(connection);
@@ -1005,13 +1109,24 @@ use super::*;
         let preview =
             repair_local_thread_catalog_for_options(&data_dir, "relay", &selection, &facts, true)
                 .expect("preview catalog repair");
-        assert_eq!(preview.inserted_rows, 1);
+        assert_eq!(preview.inserted_rows, 2);
+        assert_eq!(preview.updated_rows, 2);
         assert_eq!(preview.removed_rows, 1);
+        let recency_before_repair: f64 = Connection::open(&catalog_db)
+            .unwrap()
+            .query_row(
+                "SELECT source_recency_at FROM local_thread_catalog WHERE thread_id = 'previously-repaired'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recency_before_repair, 40.0);
 
         let repaired =
             repair_local_thread_catalog_for_options(&data_dir, "relay", &selection, &facts, false)
                 .expect("repair catalog");
-        assert_eq!(repaired.inserted_rows, 1);
+        assert_eq!(repaired.inserted_rows, 2);
+        assert_eq!(repaired.updated_rows, 2);
         assert_eq!(repaired.removed_rows, 1);
         let connection = Connection::open(&catalog_db).expect("reopen catalog db");
         let user_provider = connection
@@ -1022,6 +1137,32 @@ use super::*;
             )
             .expect("read repaired catalog row");
         assert_eq!(user_provider, "relay");
+        let catalog_order = connection
+            .prepare(
+                "SELECT thread_id, source_recency_at FROM local_thread_catalog
+                 WHERE host_id = 'local' AND missing_candidate = 0
+                 ORDER BY source_recency_at DESC, source_created_at DESC, thread_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            catalog_order,
+            [
+                ("observed-by-client".to_string(), 80.0),
+                ("previously-repaired".to_string(), 75.125),
+                ("user-1".to_string(), 60.25),
+                ("legacy".to_string(), 30.0),
+            ]
+        );
+        assert_eq!(
+            repair_local_thread_catalog_for_options(&data_dir, "relay", &selection, &facts, false)
+                .unwrap()
+                .total(),
+            0
+        );
         assert_eq!(
             connection
                 .query_row(
@@ -1113,6 +1254,7 @@ use super::*;
                 data_dir: data_dir.clone(),
                 last_pid: None,
             }],
+            false,
         )
         .expect("dry run summary");
 
@@ -1240,6 +1382,7 @@ use super::*;
             "target-instance",
             "Target instance",
             &target_dir,
+            false,
         )
         .expect("repair target instance");
         assert_eq!(first.instance_count, 1);
@@ -1267,6 +1410,7 @@ use super::*;
             "target-instance",
             "Target instance",
             &target_dir,
+            false,
         )
         .expect("repeat target repair");
         assert_eq!(second.mutated_instance_count, 0);
@@ -1282,6 +1426,7 @@ use super::*;
             "target-instance",
             "Target instance",
             &target_dir,
+            false,
         )
         .expect("repair target after provider switch");
         assert_eq!(switched_back.mutated_instance_count, 1);

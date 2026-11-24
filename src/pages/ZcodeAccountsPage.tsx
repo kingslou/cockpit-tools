@@ -10,6 +10,8 @@ import {
 } from '../components/codebuddy-suite/CodebuddySuiteAccountsSharedView';
 import { useProviderAccountsPage } from '../hooks/useProviderAccountsPage';
 import * as zcodeService from '../services/zcodeService';
+import * as codexService from '../services/codexService';
+import { emitAccountsChanged } from '../utils/accountSyncEvents';
 import { useZcodeAccountStore } from '../stores/useZcodeAccountStore';
 import {
   getZcodeAccountDisplayEmail,
@@ -23,20 +25,19 @@ import { compareCurrentAccountFirst } from '../utils/currentAccountSort';
 import { ZcodeInstancesContent } from './ZcodeInstancesPage';
 
 const FLOW_NOTICE_KEY = 'agtools.zcode.flow_notice_collapsed';
-const CURRENT_ACCOUNT_KEY = 'agtools.zcode.current_account_id';
 
 export function ZcodeAccountsPage() {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<PlatformOverviewTab>('overview');
   const [oauthProvider, setOauthProvider] = useState<zcodeService.ZcodeOAuthProvider>('zai');
   const [apiKeyProvider, setApiKeyProvider] = useState<zcodeService.ZcodeApiKeyProvider>('zai');
+  const [codexBindingId, setCodexBindingId] = useState<string | null>(null);
   const store = useZcodeAccountStore();
 
   const page = useProviderAccountsPage<ZcodeAccount>({
     platformKey: 'zcode',
     oauthLogPrefix: 'ZcodeOAuth',
     flowNoticeCollapsedKey: FLOW_NOTICE_KEY,
-    currentAccountIdKey: CURRENT_ACCOUNT_KEY,
     exportFilePrefix: 'zcode_accounts',
     oauthTabKeys: ['oauth'],
     store: {
@@ -61,6 +62,7 @@ export function ZcodeAccountsPage() {
     },
     dataService: {
       importFromJson: zcodeService.importZcodeFromJson,
+      importFromFile: zcodeService.importZcodeFromFile,
       importFromLocal: zcodeService.importZcodeFromLocal,
       addWithToken: (apiKey) => zcodeService.importZcodeApiKey(apiKey, apiKeyProvider),
       exportAccounts: zcodeService.exportZcodeAccounts,
@@ -89,6 +91,17 @@ export function ZcodeAccountsPage() {
       }),
     [page.sortDirection, store.accounts, store.currentAccountId],
   );
+
+  const handleExposeToCodex = async (account: ZcodeAccount) => {
+    if (account.auth_mode !== 'api_key' || codexBindingId) return;
+    setCodexBindingId(account.id);
+    try {
+      await codexService.addCodexAccountFromZcode(account.id);
+      await emitAccountsChanged({ platformId: 'codex', reason: 'import' });
+    } finally {
+      setCodexBindingId(null);
+    }
+  };
 
   const platformConfig: CodebuddySuiteAccountsPlatformConfig<ZcodeAccount> = {
     pageClassName: 'zcode-accounts-page',
@@ -155,6 +168,18 @@ export function ZcodeAccountsPage() {
     getUsage: getZcodeUsage,
     getQuotaGroups: getZcodeQuotaGroups,
     hasQuotaData: (account) => hasZcodeQuotaData(account),
+    renderCardActionExtra: (account) => account.auth_mode === 'api_key' ? (
+      <button
+        type="button"
+        className="btn btn-secondary"
+        disabled={codexBindingId !== null}
+        aria-busy={codexBindingId === account.id}
+        title="仅在 Native Rust 网关中接入，不会复制 API Key 到 Codex 配置"
+        onClick={() => { void handleExposeToCodex(account); }}
+      >
+        {codexBindingId === account.id ? '接入中…' : '接入 Codex 网关'}
+      </button>
+    ) : null,
     usagePrefix: 'zcode',
     quotaPrefix: 'zcode',
     tableUsageClassName: 'zcode-table-usage',

@@ -38,7 +38,7 @@
     }
 
     #[test]
-    fn deepseek_provider_model_slots_include_deterministic_vision_shell() {
+    fn deepseek_provider_model_slots_keep_upstream_ids() {
         let slots = super::allocate_provider_model_slots(&[
             "deepseek-v4-flash".to_string(),
             "deepseek-v4-pro".to_string(),
@@ -48,15 +48,15 @@
             slots,
             vec![
                 super::ProviderGatewayModelSlot {
-                    client_model: "gpt-5.6-luna".to_string(),
+                    client_model: "deepseek-v4-flash".to_string(),
                     upstream_model: "deepseek-v4-flash".to_string(),
                 },
                 super::ProviderGatewayModelSlot {
-                    client_model: "gpt-5.6-sol".to_string(),
+                    client_model: "deepseek-v4-pro".to_string(),
                     upstream_model: "deepseek-v4-pro".to_string(),
                 },
                 super::ProviderGatewayModelSlot {
-                    client_model: "gpt-5.6-terra".to_string(),
+                    client_model: "deepseek-v4-flash-vision-exp".to_string(),
                     upstream_model: "deepseek-v4-flash-vision-exp".to_string(),
                 },
             ]
@@ -395,6 +395,40 @@
             .expect("zero windows without credits should be exhausted");
         assert!(exhausted.exhausted);
         assert_eq!(super::resolve_remaining_quota(&exhausted_account), Some(0));
+    }
+
+    #[test]
+    fn workspace_credits_keep_zero_window_accounts_out_of_quota_cooldown() {
+        let now = 1_800_000_i64;
+        let raw = serde_json::json!({
+            "plan_type": "team",
+            "spend_control": { "individual_limit": null, "reached": false },
+            "credits": {
+                "balance": null, "unlimited": false, "has_credits": true,
+                "overage_limit_reached": false
+            },
+            "ambient_usage": { "default": { "source": { "kind": "credits" } } }
+        });
+        let account = oauth_account_with_quota(0, 0, Some(raw.clone()));
+        assert!(!super::account_quota_cooldown(&account, now).unwrap().exhausted);
+        assert_eq!(super::resolve_remaining_quota(&account), Some(1));
+        assert!(super::account_quota_cooldown_at_floor(&account, now, 5).unwrap().exhausted);
+
+        for (pointer, value) in [
+            ("/plan_type", serde_json::json!("plus")),
+            ("/spend_control/reached", serde_json::json!(true)),
+            ("/credits/overage_limit_reached", serde_json::json!(true)),
+            ("/credits/has_credits", serde_json::json!(false)),
+            ("/credits/balance", serde_json::json!(0)),
+        ] {
+            let mut blocked = raw.clone();
+            *blocked.pointer_mut(pointer).unwrap() = value;
+            if matches!(pointer, "/spend_control/reached" | "/credits/overage_limit_reached") {
+                blocked["credits"]["balance"] = serde_json::json!(100);
+            }
+            let account = oauth_account_with_quota(0, 0, Some(blocked));
+            assert!(super::account_quota_cooldown(&account, now).unwrap().exhausted, "{pointer}");
+        }
     }
 
     #[test]
@@ -784,7 +818,7 @@
         sidecar_codex_key_config_value, sidecar_config_fingerprint,
         sidecar_config_fingerprint_with_account_proxies, account_proxy_fingerprint,
         sidecar_local_account_usable_for_start, sidecar_payload_default_service_tier,
-        sidecar_quota_reserve_snapshot_value, sidecar_routing_strategy_value, sidecar_stable_id,
+        sidecar_routing_strategy_value, sidecar_stable_id,
         sidecar_usage_event_is_client_canceled, sidecar_usage_event_should_auto_restart,
         now_ms, stats_snapshot_without_events, supported_codex_model_ids,
         sync_provider_gateway_runtime_auth_file,
@@ -805,7 +839,6 @@
         BOUND_OAUTH_QUOTA_RESERVE_MAX_SNAPSHOT_AGE_SECONDS, CODEX_AUTO_REVIEW_MODEL_ID,
         CODEX_GPT_RESERVE_MODEL_ID,
         CODEX_IMAGEGEN_ACTOR_HEADER, CODEX_IMAGE_MODEL_ID,
-        DEFAULT_CODEX_IMAGE_GENERATION_MODEL,
         CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE, CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE,
         CODEX_LOCAL_ACCESS_DISABLE_HOSTED_IMAGE_GENERATION_HEADER,
         CODEX_LOCAL_ACCESS_DISABLE_HOSTED_IMAGE_GENERATION_HEADER_VALUE,
@@ -1092,35 +1125,49 @@
             port: 14998,
             api_key: "local-api-key".to_string(),
             api_keys: Vec::new(),
+            account_pools: Vec::new(),
+            account_pool_revision: 0,
             access_scope: CodexLocalAccessScope::Localhost,
             client_base_url_host: CodexLocalAccessClientBaseUrlHost::default(),
             image_generation_mode: CodexLocalAccessImageGenerationMode::default(),
-            image_generation_model: DEFAULT_CODEX_IMAGE_GENERATION_MODEL.to_string(),
+            // This fixture represents an existing service that selected 2.5.
+            image_generation_model: "gpt-image-2.5".to_string(),
         image_generation_models: crate::models::codex_local_access::default_image_generation_models(),
         image_generation_deleted_models: Vec::new(),
         image_generation_model_catalog_revision: 0,
             image_generation_main_model: None,
             image_generation_account_policies: HashMap::new(),
+            chatgpt_plan_codex_image_policies: HashMap::new(),
+            chatgpt_plan_service_revision: 0,
+            paused_account_ids: Vec::new(),
+            official_account_source_ids: HashMap::new(),
+            official_account_bindings: HashMap::new(),
+        service_account_identity_fingerprints: HashMap::new(),
             image_generation_account_ids: Vec::new(),
         image_generation_account_models: HashMap::new(),
             // These fixtures exercise the explicitly selected Go engine.
             gateway_mode: CodexLocalAccessGatewayMode::Sidecar,
+            capability_fallback: Default::default(),
+        multi_agent: Default::default(),
             native_gateway_default_migrated: true,
             upstream_proxy_url: None,
             routing_strategy: CodexLocalAccessRoutingStrategy::default(),
             custom_routing_rules: Vec::new(),
             account_model_rules: Vec::new(),
+            account_quota_floors: HashMap::new(),
             model_aliases: Vec::new(),
             suppress_oauth_model_alias: false,
             model_pricing_version: DEFAULT_MODEL_PRICING_VERSION,
             model_pricings: Vec::new(),
             excluded_models: Vec::new(),
             session_affinity: true,
+            session_identity_mapping_enabled: true,
             session_affinity_ttl_ms: DEFAULT_SESSION_AFFINITY_TTL_MS,
             session_affinity_default_enabled_migrated: true,
             responses_websockets_enabled: false,
             max_retry_credentials: 0,
             max_retry_interval_ms: DEFAULT_MAX_RETRY_INTERVAL_MS,
+            continuous_overload_retry: false,
             timeouts: CodexLocalAccessTimeouts::default(),
             active_timeout_preset_id: "long_wait".to_string(),
             timeout_presets: Vec::new(),
@@ -1750,7 +1797,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
     }
 
     #[test]
-    fn official_deepseek_responses_uses_shell_remap_gateway() {
+    fn official_deepseek_responses_gateway_uses_original_model_ids() {
         let mut account = CodexAccount::new_api_key(
             "local-account-id".to_string(),
             "deepseek@example.com".to_string(),
@@ -1767,6 +1814,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         account.api_wire_api = Some("responses".to_string());
         account.api_sync_model_catalog_to_codex = true;
 
+        account.api_instance_access_mode = Some("gateway".to_string());
         assert!(account_requires_provider_gateway(&account));
         assert_eq!(
             provider_gateway_model_slots(&provider_gateway_models_for_account(&account))
@@ -1774,8 +1822,8 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
                 .map(|slot| (slot.client_model.as_str(), slot.upstream_model.as_str()))
                 .collect::<Vec<_>>(),
             vec![
-                ("gpt-5.6-luna", "deepseek-v4-flash"),
-                ("gpt-5.6-sol", "deepseek-v4-pro"),
+                ("deepseek-v4-flash", "deepseek-v4-flash"),
+                ("deepseek-v4-pro", "deepseek-v4-pro"),
             ]
         );
 
@@ -1789,6 +1837,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
     #[tokio::test]
     async fn account_pool_compaction_cleanup_does_not_enable_removed_feature() {
         let deepseek_gateway = CodexLocalAccessProviderGateway {
+        auth_scheme: None,
             base_url: "https://api.deepseek.com/v1".to_string(),
             api_key: "sk-deepseek".to_string(),
             upstream_model: "deepseek-v4-pro".to_string(),
@@ -1799,12 +1848,14 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             vision_routing_model: None,
         };
         let mut key = CodexLocalAccessApiKey {
+            max_reasoning_effort: None,
             id: "provider_gateway_deepseek".to_string(),
             label: "Provider Gateway: deepseek".to_string(),
             key: "agt_test".to_string(),
             provider_gateway: Some(deepseek_gateway.clone()),
             model_routing: None,
             inherit_account_pool: Some(false),
+            account_pool_id: None,
             account_ids: Vec::new(),
             priority_account_ids: Vec::new(),
             preferred_account_id: None,
@@ -1813,6 +1864,8 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             excluded_models: Vec::new(),
             token_limit: None,
             token_used: 0,
+            budget: Default::default(),
+            budget_usage: Default::default(),
             enabled: true,
             created_at: 0,
             updated_at: 0,
@@ -1824,6 +1877,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
 
         // 非 GPT 账号池与 DeepSeek 账号池都不再写已移除的压缩开关。
         key.provider_gateway = Some(CodexLocalAccessProviderGateway {
+        auth_scheme: None,
             base_url: "https://token-plan-cn.xiaomimimo.com/v1".to_string(),
             ..deepseek_gateway.clone()
         });
@@ -1833,7 +1887,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
 
         let profile_dir = make_temp_dir("codex-pool-local-compaction");
         let config_path = profile_config_path(&profile_dir);
-        let original = "model = \"gpt-5.6-sol\"\nservice_tier = \"priority\"\n\n[features]\njs_repl = false\n";
+        let original = "model = \"deepseek-v4-pro\"\nservice_tier = \"priority\"\n\n[features]\njs_repl = false\n";
         crate::modules::codex_config_format::write_codex_config_toml_atomic(
             &config_path,
             original,
@@ -1925,7 +1979,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
     }
 
     #[test]
-    fn official_template_catalog_keeps_shell_slug_and_upstream_metadata() {
+    fn official_template_catalog_keeps_deepseek_ids_and_upstream_metadata() {
         let slots = provider_gateway_model_slots(&[
             "deepseek-v4-flash".to_string(),
             "deepseek-v4-pro".to_string(),
@@ -1937,6 +1991,8 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
                     "display_name": "DeepSeek-V4-Flash",
                     "apply_patch_tool_type": "freeform",
                     "shell_type": "shell_command",
+                    "use_responses_lite": true,
+                    "multi_agent_version": "v1",
                     "base_instructions": "flash-instr"
                 },
                 {
@@ -1944,6 +2000,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
                     "display_name": "DeepSeek-V4-Pro",
                     "apply_patch_tool_type": "freeform",
                     "shell_type": "shell_command",
+                    "tool_mode": "code_mode_only",
                     "base_instructions": "pro-instr"
                 }
             ]
@@ -1955,9 +2012,11 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             .get("models")
             .and_then(Value::as_array)
             .expect("models");
+        assert_eq!(models[0]["use_responses_lite"], false);
+        assert_eq!(models[0]["multi_agent_version"], "v1");
         assert_eq!(
             models[0].get("slug").and_then(Value::as_str),
-            Some("gpt-5.6-luna")
+            Some("deepseek-v4-flash")
         );
         assert_eq!(
             models[0].get("display_name").and_then(Value::as_str),
@@ -1971,12 +2030,14 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         );
         assert_eq!(
             models[1].get("slug").and_then(Value::as_str),
-            Some("gpt-5.6-sol")
+            Some("deepseek-v4-pro")
         );
         assert_eq!(
             models[1].get("display_name").and_then(Value::as_str),
             Some("DeepSeek-V4-Pro")
         );
+        assert_eq!(models[1]["tool_mode"], "direct");
+        assert_eq!(models[1]["shell_type"], "shell_command");
     }
 
     #[test]
@@ -1996,18 +2057,17 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
 
         assert!(!account_requires_provider_gateway(&account));
         assert!(!account_requires_bound_oauth_local_gateway(&account));
-        assert!(is_local_access_eligible_account(&account, false));
+        assert!(is_local_access_eligible_account(&account));
 
         account.bound_oauth_use_local_gateway = true;
         assert!(!account_requires_provider_gateway(&account));
-        // 绑定 OAuth：不走本地网关路径（与改前一致）
         assert!(!account_requires_bound_oauth_local_gateway(&account));
-        assert!(is_local_access_eligible_account(&account, false));
+        assert!(is_local_access_eligible_account(&account));
 
         account.bound_oauth_account_id = None;
         assert!(!account_requires_provider_gateway(&account));
         assert!(!account_requires_bound_oauth_local_gateway(&account));
-        assert!(is_local_access_eligible_account(&account, false));
+        assert!(is_local_access_eligible_account(&account));
     }
 
     #[test]
@@ -2075,6 +2135,35 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
     }
 
     #[test]
+    fn provider_gateway_models_fill_empty_catalog_for_exact_official_endpoints() {
+        for (base_url, expected_model) in [
+            ("https://ark.cn-beijing.volces.com/api/coding/v3", "ark-code-latest"),
+            ("https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-2-1-pro-260915"),
+            ("https://api.xiaomimimo.com/v1", "mimo-v2.6-pro"),
+            ("https://token-plan-cn.xiaomimimo.com/v1/", "mimo-v2.6-pro"),
+        ] {
+            let mut account = CodexAccount::new_api_key(
+                "local-account-id".to_string(),
+                "custom@example.com".to_string(),
+                "sk-test".to_string(),
+                CodexApiProviderMode::Custom,
+                Some(base_url.to_string()),
+                None,
+                None,
+                Vec::new(),
+            );
+            assert_eq!(provider_gateway_default_model_for_account(&account), expected_model);
+
+            account.api_model_catalog = vec!["user-selected-model".to_string()];
+            assert_eq!(provider_gateway_models_for_account(&account), vec!["user-selected-model"]);
+
+            account.api_model_catalog.clear();
+            account.api_base_url = Some(format!("https://relay.example/{base_url}"));
+            assert!(provider_gateway_models_for_account(&account).is_empty());
+        }
+    }
+
+    #[test]
     fn provider_gateway_models_empty_for_unknown_provider_without_catalog() {
         let account = CodexAccount::new_api_key(
             "local-account-id".to_string(),
@@ -2094,10 +2183,10 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
     #[test]
     fn provider_gateway_model_slots_are_stable_and_bounded() {
         let slots = provider_gateway_model_slots(&[
-            "deepseek-v4-pro".to_string(),
-            "deepseek-v4-flash".to_string(),
-            "deepseek-v4-lite".to_string(),
-            "deepseek-v4-extra".to_string(),
+            "vendor-pro".to_string(),
+            "vendor-flash".to_string(),
+            "vendor-lite".to_string(),
+            "vendor-extra".to_string(),
             "gpt-5.5".to_string(),
             "custom-overflow-a".to_string(),
             "custom-overflow-b".to_string(),
@@ -2115,10 +2204,10 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             vec![
                 // Explicit API-key models retain identity ahead of assigned shells.
                 ("gpt-5.5", "gpt-5.5"),
-                ("gpt-5.6-sol", "deepseek-v4-pro"),
-                ("gpt-5.6-terra", "deepseek-v4-flash"),
-                ("gpt-5.6-luna", "deepseek-v4-lite"),
-                ("deepseek-v4-extra", "deepseek-v4-extra"),
+                ("gpt-5.6-sol", "vendor-pro"),
+                ("gpt-5.6-terra", "vendor-flash"),
+                ("gpt-5.6-luna", "vendor-lite"),
+                ("vendor-extra", "vendor-extra"),
                 ("custom-overflow-a", "custom-overflow-a"),
                 ("custom-overflow-b", "custom-overflow-b"),
                 ("custom-overflow-c", "custom-overflow-c"),
@@ -2199,15 +2288,14 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         account.api_sync_model_catalog_to_codex = true;
 
         assert!(account_requires_provider_gateway(&account));
-        assert!(is_local_access_eligible_account(&account, true));
-        assert_eq!(local_access_ineligible_reason(&account, true), None);
+        assert!(is_local_access_eligible_account(&account));
+        assert_eq!(local_access_ineligible_reason(&account), None);
 
         let account_id = account.id.clone();
         let (next_ids, synced_ids, added_ids, skipped) = append_eligible_local_access_account_ids(
             &[],
             vec![account_id.clone()],
             &[account],
-            true,
         );
         assert_eq!(next_ids, vec![account_id.clone()]);
         assert_eq!(synced_ids, vec![account_id.clone()]);
@@ -2251,7 +2339,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             .collect::<Vec<_>>();
         backup_current_profile_model_before_provider_gateway(&profile_dir, &client_models)
             .expect("track provider models");
-        write_local_access_profile_model_override(&profile_dir, "gpt-5.6-luna")
+        write_local_access_profile_model_override(&profile_dir, "deepseek-v4-flash")
             .expect("write model override");
         write_provider_gateway_model_catalog(&profile_dir, &slots)
             .expect("write provider model catalog");
@@ -2266,8 +2354,8 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             .and_then(Value::as_array)
             .expect("models should be an array");
         for (model_id, display_name) in [
-            ("gpt-5.6-luna", "deepseek-v4-flash"),
-            ("gpt-5.6-sol", "deepseek-v4-pro"),
+            ("deepseek-v4-flash", "deepseek-v4-flash"),
+            ("deepseek-v4-pro", "deepseek-v4-pro"),
         ] {
             assert!(models.iter().any(|model| {
                 model.get("slug").and_then(Value::as_str) == Some(model_id)
@@ -2281,14 +2369,14 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             "model_catalog_json = \"{}\"",
             CODEX_PROVIDER_MODEL_CATALOG_FILE
         )));
-        assert!(config.contains("model = \"gpt-5.6-luna\""));
+        assert!(config.contains("model = \"deepseek-v4-flash\""));
 
         cleanup_provider_gateway_profile_model_overrides(&profile_dir).expect("cleanup overrides");
 
         let config =
             fs::read_to_string(profile_dir.join(CODEX_PROFILE_CONFIG_FILE)).expect("read config");
         assert!(!config.contains("model_catalog_json"));
-        assert!(!config.contains("model = \"gpt-5.6-sol\""));
+        assert!(!config.contains("model = \"deepseek-v4-flash\""));
         assert!(!profile_dir
             .join(CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE)
             .exists());
@@ -2668,7 +2756,8 @@ http_headers = { "x-cockpit-instance-id" = "default" }
         collection.bound_oauth_quota_reserve = Some(CodexLocalAccessQuotaReserve {
             hourly_percent: 20,
             weekly_percent: 30,
-        });
+            strict: false, safety_margin_percent: 3,
+});
 
         let changed = remove_account_refs_from_collection(
             &mut collection,
@@ -3007,269 +3096,10 @@ http_headers = { "x-cockpit-instance-id" = "default" }
         );
     }
 
-    #[test]
-    fn sidecar_fingerprint_ignores_dynamic_quota_snapshot_changes() {
-        let config = r#"{"host":"127.0.0.1","port":58393}"#;
-        let manifest_available_high = r#"{
-          "accounts": [{
-            "id": "account-a",
-            "quotaReserve": {
-              "hourlyThresholdPercent": 10,
-              "weeklyThresholdPercent": 20,
-              "snapshotUpdatedAtUnixSeconds": 100,
-              "hourlyRemainingPercent": 50,
-              "weeklyRemainingPercent": 60,
-              "hourlyWindowPresent": true,
-              "weeklyWindowPresent": true
-            }
-          }]
-        }"#;
-        let manifest_available_low = r#"{
-          "accounts": [{
-            "id": "account-a",
-            "quotaReserve": {
-              "hourlyThresholdPercent": 10,
-              "weeklyThresholdPercent": 20,
-              "snapshotUpdatedAtUnixSeconds": 100,
-              "hourlyRemainingPercent": 11,
-              "weeklyRemainingPercent": 21,
-              "hourlyWindowPresent": true,
-              "weeklyWindowPresent": true
-            }
-          }]
-        }"#;
-        let manifest_new_snapshot = r#"{
-          "accounts": [{
-            "id": "account-a",
-            "quotaReserve": {
-              "hourlyThresholdPercent": 10,
-              "weeklyThresholdPercent": 20,
-              "snapshotUpdatedAtUnixSeconds": 200,
-              "hourlyRemainingPercent": 11,
-              "weeklyRemainingPercent": 21,
-              "hourlyWindowPresent": true,
-              "weeklyWindowPresent": true
-            }
-          }]
-        }"#;
-        let manifest_blocked = r#"{
-          "accounts": [{
-            "id": "account-a",
-            "quotaReserve": {
-              "hourlyThresholdPercent": 10,
-              "weeklyThresholdPercent": 20,
-              "snapshotUpdatedAtUnixSeconds": 100,
-              "hourlyRemainingPercent": 10,
-              "weeklyRemainingPercent": 21,
-              "hourlyWindowPresent": true,
-              "weeklyWindowPresent": true
-            }
-          }]
-        }"#;
-        let manifest_threshold_changed = r#"{
-          "accounts": [{
-            "id": "account-a",
-            "quotaReserve": {
-              "hourlyThresholdPercent": 15,
-              "weeklyThresholdPercent": 20,
-              "snapshotUpdatedAtUnixSeconds": 100,
-              "hourlyRemainingPercent": 50,
-              "weeklyRemainingPercent": 60,
-              "hourlyWindowPresent": true,
-              "weeklyWindowPresent": true
-            }
-          }]
-        }"#;
 
-        assert_eq!(
-            sidecar_config_fingerprint(config, manifest_available_high),
-            sidecar_config_fingerprint(config, manifest_available_low)
-        );
-        assert_eq!(
-            sidecar_config_fingerprint(config, manifest_available_low),
-            sidecar_config_fingerprint(config, manifest_new_snapshot)
-        );
-        assert_eq!(
-            sidecar_config_fingerprint(config, manifest_available_low),
-            sidecar_config_fingerprint(config, manifest_blocked)
-        );
-        assert_ne!(
-            sidecar_config_fingerprint(config, manifest_available_high),
-            sidecar_config_fingerprint(config, manifest_threshold_changed)
-        );
-    }
 
-    #[test]
-    fn bound_oauth_quota_reserve_blocks_at_threshold_and_fails_closed() {
-        let reserve = CodexLocalAccessQuotaReserve {
-            hourly_percent: 20,
-            weekly_percent: 10,
-        };
-        let blocked =
-            test_oauth_account_with_quota("account-bound", 20, 90, Some(true), Some(true));
-        assert!(bound_oauth_quota_reserve_blocks_account(
-            &reserve,
-            Some(&blocked)
-        ));
 
-        let available =
-            test_oauth_account_with_quota("account-bound", 21, 11, Some(true), Some(true));
-        assert!(!bound_oauth_quota_reserve_blocks_account(
-            &reserve,
-            Some(&available)
-        ));
 
-        let ignored_hourly =
-            test_oauth_account_with_quota("account-bound", 0, 11, Some(false), Some(true));
-        assert!(!bound_oauth_quota_reserve_blocks_account(
-            &reserve,
-            Some(&ignored_hourly)
-        ));
-        assert!(bound_oauth_quota_reserve_blocks_account(&reserve, None));
-
-        let mut quota_error = available;
-        quota_error.quota_error = Some(CodexQuotaErrorInfo {
-            code: Some("quota_refresh_failed".to_string()),
-            message: "refresh failed".to_string(),
-            timestamp: 1,
-        });
-        assert!(bound_oauth_quota_reserve_blocks_account(
-            &reserve,
-            Some(&quota_error)
-        ));
-
-        let mut stale =
-            test_oauth_account_with_quota("account-stale", 80, 80, Some(true), Some(true));
-        stale.usage_updated_at = Some(
-            chrono::Utc::now().timestamp() - BOUND_OAUTH_QUOTA_RESERVE_MAX_SNAPSHOT_AGE_SECONDS - 1,
-        );
-        assert!(bound_oauth_quota_reserve_blocks_account(
-            &reserve,
-            Some(&stale)
-        ));
-
-        let mut missing_timestamp =
-            test_oauth_account_with_quota("account-missing", 80, 80, Some(true), Some(true));
-        missing_timestamp.usage_updated_at = None;
-        assert!(bound_oauth_quota_reserve_blocks_account(
-            &reserve,
-            Some(&missing_timestamp)
-        ));
-
-        let mut future_timestamp =
-            test_oauth_account_with_quota("account-future", 80, 80, Some(true), Some(true));
-        future_timestamp.usage_updated_at = Some(chrono::Utc::now().timestamp() + 60);
-        assert!(bound_oauth_quota_reserve_blocks_account(
-            &reserve,
-            Some(&future_timestamp)
-        ));
-
-        let transient =
-            test_oauth_account_with_quota("account-transient", 80, 80, Some(true), Some(true));
-        bound_oauth_quota_refresh_failures()
-            .lock()
-            .unwrap()
-            .insert(transient.id.clone());
-        assert!(bound_oauth_quota_reserve_blocks_account(
-            &reserve,
-            Some(&transient)
-        ));
-        bound_oauth_quota_refresh_failures()
-            .lock()
-            .unwrap()
-            .remove(&transient.id);
-    }
-
-    #[test]
-    fn bound_oauth_quota_reserve_filters_only_the_bound_account() {
-        let reserve = CodexLocalAccessQuotaReserve {
-            hourly_percent: 20,
-            weekly_percent: 10,
-        };
-        let blocked =
-            test_oauth_account_with_quota("account-bound", 20, 90, Some(true), Some(true));
-        let scoped = vec!["account-bound".to_string(), "account-other".to_string()];
-
-        assert_eq!(
-            filter_bound_oauth_quota_reserve_account(
-                scoped,
-                "account-bound",
-                &reserve,
-                Some(&blocked),
-            ),
-            vec!["account-other"]
-        );
-    }
-
-    #[test]
-    fn sidecar_manifest_keeps_thresholds_and_snapshot_state_is_separate() {
-        let mut collection = test_local_access_collection(vec!["account-bound".to_string()]);
-        collection.bound_oauth_account_id = Some("account-bound".to_string());
-        collection.bound_oauth_quota_reserve = Some(CodexLocalAccessQuotaReserve {
-            hourly_percent: 20,
-            weekly_percent: 10,
-        });
-        let account =
-            test_oauth_account_with_quota("account-bound", 75, 40, Some(true), Some(false));
-
-        let manifest = sidecar_account_manifest_value(&account, Some("auth.json"), &collection);
-        let reserve = manifest
-            .get("quotaReserve")
-            .expect("quota reserve should exist");
-        assert_eq!(reserve["hourlyThresholdPercent"], json!(20));
-        assert_eq!(reserve["weeklyThresholdPercent"], json!(10));
-        assert!(reserve.get("snapshotUpdatedAtUnixSeconds").is_none());
-        assert!(reserve.get("hourlyRemainingPercent").is_none());
-
-        let snapshot = sidecar_quota_reserve_snapshot_value(&collection, &account)
-            .expect("quota reserve snapshot should exist");
-        assert_eq!(
-            snapshot["snapshotUpdatedAtUnixSeconds"],
-            json!(account.usage_updated_at)
-        );
-        assert_eq!(snapshot["hourlyRemainingPercent"], json!(75));
-        assert_eq!(snapshot["weeklyRemainingPercent"], json!(40));
-        assert_eq!(snapshot["hourlyWindowPresent"], json!(true));
-        assert_eq!(snapshot["weeklyWindowPresent"], json!(false));
-    }
-
-    #[test]
-    fn sidecar_fingerprint_ignores_all_dynamic_reserve_states() {
-        let config = r#"{"host":"127.0.0.1","port":58393}"#;
-        let manifest = |remaining: Value| {
-            json!({
-                "accounts": [{
-                    "id": "account-a",
-                    "quotaReserve": {
-                        "hourlyThresholdPercent": 20,
-                        "weeklyThresholdPercent": 10,
-                        "hourlyRemainingPercent": remaining,
-                        "weeklyRemainingPercent": 80,
-                        "hourlyWindowPresent": true,
-                        "weeklyWindowPresent": true
-                    }
-                }]
-            })
-            .to_string()
-        };
-        let available_80 = manifest(json!(80));
-        let available_70 = manifest(json!(70));
-        let blocked_20 = manifest(json!(20));
-        let unknown = manifest(Value::Null);
-
-        assert_eq!(
-            sidecar_config_fingerprint(config, &available_80),
-            sidecar_config_fingerprint(config, &available_70)
-        );
-        assert_eq!(
-            sidecar_config_fingerprint(config, &available_70),
-            sidecar_config_fingerprint(config, &blocked_20)
-        );
-        assert_eq!(
-            sidecar_config_fingerprint(config, &blocked_20),
-            sidecar_config_fingerprint(config, &unknown)
-        );
-    }
 
     #[test]
     fn account_model_rules_block_matching_model_only() {
@@ -3624,7 +3454,6 @@ http_headers = { "x-cockpit-instance-id" = "default" }
                 "missing".to_string(),
             ],
             &[existing.clone(), added, free.clone(), chat],
-            true,
         );
 
         assert_eq!(
@@ -3633,23 +3462,21 @@ http_headers = { "x-cockpit-instance-id" = "default" }
                 existing.id.clone(),
                 "preserved".to_string(),
                 "added".to_string(),
+                free.id.clone(),
                 "chat".to_string()
             ]
         );
         assert_eq!(
             synced_ids,
-            vec![existing.id, "added".to_string(), "chat".to_string()]
+            vec![existing.id, "added".to_string(), free.id.clone(), "chat".to_string()]
         );
-        assert_eq!(added_ids, vec!["added".to_string(), "chat".to_string()]);
+        assert_eq!(added_ids, vec!["added".to_string(), free.id, "chat".to_string()]);
         assert_eq!(
             skipped
                 .iter()
                 .map(|item| (item.account_id.as_str(), item.reason.as_str()))
                 .collect::<Vec<_>>(),
-            vec![
-                (free.id.as_str(), "free_restricted"),
-                ("missing", "not_found"),
-            ]
+            vec![("missing", "not_found")]
         );
     }
 
@@ -3662,9 +3489,9 @@ http_headers = { "x-cockpit-instance-id" = "default" }
         pending.tokens.id_token = String::new();
         pending.tokens.refresh_token = None;
 
-        assert!(!is_local_access_eligible_account(&pending, true));
+        assert!(!is_local_access_eligible_account(&pending));
         assert_eq!(
-            local_access_ineligible_reason(&pending, true),
+            local_access_ineligible_reason(&pending),
             Some("pending_oauth")
         );
 
@@ -3672,7 +3499,6 @@ http_headers = { "x-cockpit-instance-id" = "default" }
             &[],
             vec![pending.id.clone()],
             &[pending.clone()],
-            true,
         );
         assert!(next_ids.is_empty());
         assert!(synced_ids.is_empty());
@@ -3701,12 +3527,11 @@ http_headers = { "x-cockpit-instance-id" = "default" }
             chatgpt_account_is_fedramp: false,
         });
 
-        assert!(is_local_access_eligible_account(&account, true));
+        assert!(is_local_access_eligible_account(&account));
         let (_, synced_ids, added_ids, skipped) = append_eligible_local_access_account_ids(
             &[],
             vec![account.id.clone()],
             &[account.clone()],
-            true,
         );
         assert_eq!(synced_ids, vec![account.id.clone()]);
         assert_eq!(added_ids, vec![account.id]);
@@ -4022,10 +3847,12 @@ http_headers = { "x-cockpit-instance-id" = "default" }
     fn provider_gateway_api_key_disables_profile_websockets() {
         let mut collection = test_local_access_collection(Vec::new());
         collection.api_keys.push(CodexLocalAccessApiKey {
+            max_reasoning_effort: None,
             id: "provider_gateway_deepseek".to_string(),
             label: "Provider Gateway: DeepSeek".to_string(),
             key: "deepseek-local-key".to_string(),
             provider_gateway: Some(CodexLocalAccessProviderGateway {
+        auth_scheme: None,
                 base_url: "https://api.deepseek.com/v1".to_string(),
                 api_key: "sk-deepseek".to_string(),
                 upstream_model: "deepseek-v4-pro".to_string(),
@@ -4037,6 +3864,7 @@ http_headers = { "x-cockpit-instance-id" = "default" }
         }),
             model_routing: None,
             inherit_account_pool: Some(false),
+            account_pool_id: None,
             account_ids: vec!["deepseek-account".to_string()],
             priority_account_ids: Vec::new(),
             preferred_account_id: None,
@@ -4045,6 +3873,8 @@ http_headers = { "x-cockpit-instance-id" = "default" }
             excluded_models: Vec::new(),
             token_limit: None,
             token_used: 0,
+            budget: Default::default(),
+            budget_usage: Default::default(),
             enabled: true,
             created_at: 0,
             updated_at: 0,
@@ -4075,6 +3905,7 @@ http_headers = { "x-cockpit-instance-id" = "default" }
                 namespace: "cpa".to_string(),
                 provider_account_id: "cpa-account".to_string(),
                 provider_gateway: CodexLocalAccessProviderGateway {
+        auth_scheme: None,
                     base_url: "https://cpa.example.com/v1".to_string(),
                     api_key: "sk-cpa".to_string(),
                     upstream_model: "gpt-5.5".to_string(),
@@ -4224,6 +4055,7 @@ http_headers = { "x-cockpit-instance-id" = "default" }
                 display_name: "5.6 Luna".to_string(),
                 reasoning_efforts: None,
                 default_reasoning_effort: None,
+                ultra_reasoning_effort: None,
                 context_window: Some(516000),
                 auto_compact_token_limit: Some(460000),
             },
@@ -4232,6 +4064,7 @@ http_headers = { "x-cockpit-instance-id" = "default" }
                 display_name: "GPT-5.6 Reserve".to_string(),
                 reasoning_efforts: None,
                 default_reasoning_effort: None,
+                ultra_reasoning_effort: None,
                 context_window: None,
                 auto_compact_token_limit: None,
             },
@@ -4280,3 +4113,5 @@ http_headers = { "x-cockpit-instance-id" = "default" }
 
         fs::remove_dir_all(profile_dir).expect("cleanup overlay profile");
     }
+
+    include!("codex_local_access_tests_sidecar_reserve.rs");

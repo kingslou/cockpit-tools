@@ -1,6 +1,22 @@
 use super::*;
 use std::{ffi::OsString, fs, path::PathBuf};
 
+#[tokio::test]
+async fn structured_preview_never_starts_engine_or_reads_resources() {
+    let _env = crate::modules::test_support::env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = DataDir::new();
+    fs::write(dir.path.join("proxy-engine/active.json"), b"broken engine").unwrap();
+    fs::write(dir.path.join("codex-proxy-sources.json"), b"must not decrypt").unwrap();
+    let preview = codex_proxy_catalog_preview(
+        "proxy-providers:\n  local: {type: file, path: missing.age, age-secret-key: synthetic}".into(),
+        crate::modules::codex_proxy_manual_import::ImportOptions { resource_directory: "/must-not-read".into(), ..Default::default() }
+    ).await.unwrap();
+    assert!(preview.native_profile);
+    assert_eq!(preview.valid, 0);
+    assert!(!dir.path.join("codex-proxy-assets").exists());
+    assert_eq!(fs::read(dir.path.join("codex-proxy-sources.json")).unwrap(), b"must not decrypt");
+}
+
 struct DataDir {
     path: PathBuf,
     previous: Vec<(&'static str, Option<OsString>)>,
@@ -271,7 +287,7 @@ fn default_and_managed_instance_preflight_only_requires_engine_for_node_desktop_
                 let target = crate::commands::codex_instance::resolve_codex_instance_start_target(id).unwrap();
                 assert_eq!(target.launch_mode, expected_mode);
                 assert_eq!(target.is_default, id == "__default__");
-                let result = crate::commands::codex_proxy_engine::codex_proxy_instance_preflight(id.into()).await;
+                let result = target.preflight_desktop_proxy(None).await;
                 if expected_mode == InstanceLaunchMode::App && binding.starts_with("trojan://") {
                     assert_eq!(result.unwrap_err(), "ENGINE_INSTALL_VERIFY");
                 } else {

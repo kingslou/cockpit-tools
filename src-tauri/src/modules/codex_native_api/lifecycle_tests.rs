@@ -6,12 +6,36 @@ use tokio::sync::Semaphore;
 
 #[derive(Default)]
 struct Recorder {
+    quotas: Mutex<Vec<(String, super::super::rate_limits::QuotaSnapshot)>>,
     reports: Mutex<Vec<RequestReport>>,
     contexts: Mutex<Vec<DiagnosticContext>>,
+    invalidations: Mutex<Vec<String>>,
     changed: Notify,
+    quota_checks: Mutex<Vec<String>>,
+    quota_denied: Mutex<Vec<String>>,
+    quota_requests: Mutex<Vec<String>>,
 }
 
 impl Host for Recorder {
+    fn quota_request_started(&self, account_id: &str) {
+        self.quota_requests.lock().unwrap().push(account_id.into());
+    }
+    fn check_quota_before_send(&self, account_id: &str) -> Result<(), ServiceError> {
+        self.quota_checks.lock().unwrap().push(account_id.into());
+        if self.quota_denied.lock().unwrap().iter().any(|id| id == account_id) {
+            return Err(ServiceError::new(429, "quota_reserved", "Synthetic reserve"));
+        }
+        Ok(())
+    }
+
+    fn invalidate_transport(&self, identity: &str) -> bool {
+        self.invalidations.lock().unwrap().push(identity.to_owned());
+        true
+    }
+    fn observe_rate_limits(&self, account_id: &str, snapshot: super::super::rate_limits::QuotaSnapshot,
+        _: std::time::Instant) {
+        self.quotas.lock().unwrap().push((account_id.to_owned(), snapshot));
+    }
     fn authorize<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Caller, ServiceError>> {
         Box::pin(async { unreachable!() })
     }
@@ -36,6 +60,40 @@ impl Host for Recorder {
             self.contexts.lock().unwrap().push(context);
         })
     }
+}
+
+include!("lifecycle_dispatch_tests.rs");
+include!("network_recovery_lifecycle_tests.rs");
+
+#[tokio::test]
+async fn native_lifecycle_local_quota_checks_are_not_inference_dispatch() {
+    let (mut tracker, host, _activity, _stop, _gate) = fixture().await;
+    tracker.quota_account = Some("quota-check-only".into());
+    tracker.check_quota_before_send().unwrap();
+    tracker.check_quota_before_send().unwrap();
+    assert!(host.quota_requests.lock().unwrap().is_empty());
+    tracker.quota_request_started();
+    assert_eq!(*host.quota_requests.lock().unwrap(), ["quota-check-only"]);
+    host.quota_denied.lock().unwrap().push("quota-check-only".into());
+    assert_eq!(tracker.check_quota_before_send().unwrap_err().code, "quota_reserved");
+    assert_eq!(host.quota_requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn native_lifecycle_records_last_reasoning_configuration_update() {
+    let (mut tracker, _host, _activity, _stop, _gate) = fixture().await;
+    tracker.request_metadata(&json!({
+        "reasoning": {"effort": "medium"},
+        "input": [
+            {"type": "configuration_update", "reasoning": {"effort": "low"}},
+            {"type": "configuration_update", "reasoning": {"effort": " High "}},
+            {"type": "configuration_update", "reasoning": {"effort": null}},
+            {"type": "message", "reasoning": {"effort": "xhigh"}}
+        ]
+    }));
+    assert_eq!(tracker.metadata_report().unwrap().reasoning_effort.as_deref(), Some("high"));
+    tracker.request_metadata(&json!({"reasoning": {"effort": "medium"}}));
+    assert_eq!(tracker.metadata_report().unwrap().reasoning_effort.as_deref(), Some("medium"));
 }
 
 fn usage() -> Value {
@@ -83,6 +141,27 @@ async fn recorded(host: &Recorder) -> RequestReport {
     })
     .await
     .expect("report persisted without waiting for a live request")
+}
+
+#[tokio::test]
+async fn native_lifecycle_quota_is_observed_before_completion_and_ignores_outgoing_headers() {
+    let (mut tracker, host, _activity, _stop, _gate) = fixture().await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-codex-primary-used-percent", "89.5".parse().unwrap());
+    tracker.quota_headers(&headers);
+    assert!(host.quotas.lock().unwrap().is_empty(), "unrelated providers cannot update Codex quota");
+    tracker.quota_account = Some("oauth-quota-fixture".into());
+    tracker.upstream_headers(&headers);
+    assert!(host.quotas.lock().unwrap().is_empty(), "request headers are not quota evidence");
+    tracker.quota_headers(&headers);
+    tracker.quota_event(&json!({"type":"codex.rate_limits","rate_limits":{
+        "secondary":{"used_percent":75.25,"window_minutes":10080,"reset_at":5000}}}));
+    let quotas = host.quotas.lock().unwrap();
+    assert_eq!(quotas.len(), 2);
+    assert_eq!(quotas[0].0, "oauth-quota-fixture");
+    assert_eq!(quotas[0].1.primary.as_ref().unwrap().remaining_percent, 10.5);
+    assert_eq!(quotas[1].1.secondary.as_ref().unwrap().remaining_percent, 24.75);
+    assert!(host.reports.lock().unwrap().is_empty(), "quota delivery does not wait for request persistence");
 }
 
 #[tokio::test]
@@ -232,6 +311,7 @@ async fn native_lifecycle_unsettled_adapter_has_a_bounded_deadline() {
         receiver,
         tracker.stop.clone(),
         tracker.started,
+        tracker.response_started,
         Duration::from_millis(10),
     )
     .await;

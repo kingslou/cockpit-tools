@@ -442,11 +442,44 @@ pub async fn client_builder(
     account: &CodexAccount,
     builder: reqwest::ClientBuilder,
 ) -> Result<reqwest::ClientBuilder, String> {
+    client_builder_with_account_lookup(account, builder, false).await
+}
+
+pub(crate) async fn import_preview_client_builder(
+    account: &CodexAccount,
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::ClientBuilder, String> {
+    client_builder_with_account_lookup(account, builder, true).await
+}
+
+async fn client_builder_with_account_lookup(
+    account: &CodexAccount,
+    builder: reqwest::ClientBuilder,
+    allow_unsaved_account: bool,
+) -> Result<reqwest::ClientBuilder, String> {
     if !codex_account_proxy::eligible(account) {
         return Ok(builder);
     }
     // Refresh the routing choice before applying caller defaults.
-    let current = load(&account.id).await?;
+    let current = if allow_unsaved_account
+        && super::codex_client_proxy::route_target(&account.id).is_none()
+    {
+        let account_id = account.id.clone();
+        let Some(current) = read_with_limit(
+            READS.clone(),
+            READ_QUEUE_TIMEOUT,
+            READ_TOTAL_TIMEOUT,
+            move || codex_account::load_account_checked(&account_id),
+        )
+        .await??
+        else {
+            return Ok(builder);
+        };
+        current
+    } else {
+        load_stored(&account.id).await?
+    };
+    ensure_account_proxy_state(&current).await?;
     if current.egress_proxy_disabled {
         return Ok(builder.no_proxy());
     }
@@ -514,6 +547,7 @@ pub(crate) async fn stored_accounts() -> Result<Vec<CodexAccount>, String> {
 pub(crate) async fn ensure_account_proxy_state(account: &CodexAccount) -> Result<(), String> {
     if codex_account_proxy::eligible(account)
         && !account.egress_proxy_disabled
+        && !account.egress_proxy_client_defaults
         && !account
             .egress_proxy_url
             .as_deref()
@@ -750,16 +784,20 @@ pub async fn save_binding_with_mode(
     input: Option<String>,
     disabled: bool,
 ) -> Result<CodexAccount, String> {
-    save_binding_with_policy(account_id, input, disabled, false).await
+    save_binding_with_policy(account_id, input, disabled, false, false).await
 }
 
 /// Explicit pool allocation must not overwrite a manual binding made while a
 /// candidate engine was starting. Recheck under the durable account token lock.
 pub(crate) async fn save_binding_if_unbound(account_id: String, input: String) -> Result<CodexAccount, String> {
-    save_binding_with_policy(account_id, Some(input), false, true).await
+    save_binding_with_policy(account_id, Some(input), false, true, false).await
 }
 
-async fn save_binding_with_policy(account_id: String, input: Option<String>, disabled: bool, require_unbound: bool) -> Result<CodexAccount, String> {
+pub async fn save_client_defaults(account_id: String) -> Result<CodexAccount, String> {
+    save_binding_with_policy(account_id, None, false, false, true).await
+}
+
+async fn save_binding_with_policy(account_id: String, input: Option<String>, disabled: bool, require_unbound: bool, client_defaults: bool) -> Result<CodexAccount, String> {
     if disabled && input.is_some() {
         return Err("PROXY_INVALID_URL".into());
     }
@@ -813,11 +851,12 @@ async fn save_binding_with_policy(account_id: String, input: Option<String>, dis
         let _write_reservation = write_reservation;
         if require_unbound {
             let current = codex_account::load_account(&account_id).ok_or("PROXY_ACCOUNT_NOT_FOUND")?;
-            if current.egress_proxy_url.is_some() || current.egress_proxy_disabled {
+            if current.egress_proxy_url.is_some() || current.egress_proxy_disabled || current.egress_proxy_client_defaults {
                 return Err("codex.proxyQuality.errors.bindingChanged".into());
             }
         }
-        codex_account::update_account_egress_proxy(&account_id, persisted, disabled)
+        if client_defaults { codex_account::update_account_client_proxy_defaults(&account_id) }
+        else { codex_account::update_account_egress_proxy(&account_id, persisted, disabled) }
     })
     .await?;
     // Publication is still under the token lock. Include starts that appeared during the
@@ -868,6 +907,44 @@ pub async fn clear_binding_if_source(
     }
     notify_local_access_gateway_after_proxy_change();
     Ok(Some(account))
+}
+
+/// Apply source network settings without replacing a frozen account's nodes or choices.
+pub async fn sync_source_network(
+    source_id: &str,
+    network: super::codex_proxy_network::NetworkOptions,
+) -> Result<(), String> {
+    use super::codex_proxy_catalog_binding as binding;
+
+    let source = source_id.to_owned();
+    let account_ids = read_with_limit(READS.clone(), READ_QUEUE_TIMEOUT, READ_TOTAL_TIMEOUT, move || {
+        Ok::<_, String>(codex_account::list_accounts_for_proxy_removal()?
+            .into_iter()
+            .filter(codex_account_proxy::eligible)
+            .filter(|account| account.egress_proxy_url.as_deref().is_some_and(|raw| {
+                binding::belongs_to_source(raw, &source)
+            }))
+            .map(|account| account.id)
+            .collect::<Vec<_>>())
+    }).await??;
+    for account_id in account_ids {
+        let source = source_id.to_owned();
+        let network = network.clone();
+        let token_lock = codex_account::codex_token_lock_for(&account_id);
+        persist_binding_mutation(token_lock, move || {
+            let Some(account) = codex_account::load_account_checked(&account_id)? else { return Ok(()); };
+            let Some(raw) = account.egress_proxy_url.as_deref().filter(|raw| {
+                codex_account_proxy::eligible(&account) && binding::belongs_to_source(raw, &source)
+            }) else { return Ok(()); };
+            let updated = binding::with_network(raw, network)?;
+            if updated != raw {
+                codex_account::update_account_egress_proxy(&account_id, Some(updated), false)?;
+            }
+            // The stable entry picks up the new snapshot on its next connection.
+            Ok(())
+        }).await?;
+    }
+    Ok(())
 }
 
 /// 统一代理开关或出口变化后，让所有已缓存的隧道回到「待重建」状态。
